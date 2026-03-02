@@ -23,7 +23,7 @@ class AIService:
             )
             return response.choices[0].message.content
         except Exception as e:
-            return f"Error en AI Service: {str(e)}"
+            raise RuntimeError(f"Error en AI Service: {str(e)}") from e
 
     def generate_student_guide(self, text, model="gpt-4o"):
         """

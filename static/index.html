@@ -30,7 +30,7 @@
                 </div>
                 <h3>ARRASTRAR ARCHIVO MP4 AQUÍ</h3>
                 <p>o haga clic para seleccionar</p>
-                <input type="file" id="fileInput" accept=".mp4" style="display: none;">
+                <input type="file" id="fileInput" accept=".mp4,.mp3,.wav,.m4a,.aac,.ogg,.flac,.wma,audio/*,video/mp4" style="display: none;">
             </div>
 
             <!-- Options -->
@@ -165,13 +165,22 @@
         const statusMessage = document.getElementById('statusMessage');
         const transcriptionModeSelect = document.getElementById('transcriptionMode');
 
+        const allowedExtensions = ['mp4', 'mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'wma'];
+        const supportedFormatsLabel = 'MP4, MP3, WAV, M4A, AAC, OGG, FLAC o WMA';
         let selectedFile = null;
         let currentJobId = null;
         let timerInterval;
         let seconds = 0;
         let pollInterval;
 
+        function getAuthHeaders(baseHeaders = {}) {
+            const token = localStorage.getItem('apiToken');
+            if (!token) return baseHeaders;
+            return { ...baseHeaders, 'X-API-Token': token };
+        }
+
         // Drag & Drop functionality
+        dropZone.querySelector('h3').innerText = 'ARRASTRA AUDIO O VIDEO AQUI';
         dropZone.addEventListener('click', () => fileInput.click());
 
         fileInput.addEventListener('change', (e) => {
@@ -199,7 +208,14 @@
         });
 
         function handleFileSelection(file) {
-            if (file && file.type === 'video/mp4') {
+            const extension = (file?.name?.split('.').pop() || '').toLowerCase();
+
+            if (!file || !allowedExtensions.includes(extension)) {
+                alert(`Selecciona un archivo de audio o video compatible (${supportedFormatsLabel}).`);
+                return;
+            }
+
+            if (file && allowedExtensions.includes(extension)) {
                 selectedFile = file;
                 dropZone.querySelector('h3').innerText = selectedFile.name;
                 dropZone.querySelector('p').innerText = 'Listo para subir';
@@ -225,6 +241,10 @@
 
             const xhr = new XMLHttpRequest();
             xhr.open('POST', '/upload', true);
+            const token = localStorage.getItem('apiToken');
+            if (token) {
+                xhr.setRequestHeader('X-API-Token', token);
+            }
 
             xhr.upload.onprogress = (e) => {
                 if (e.lengthComputable) {
@@ -270,6 +290,7 @@
             selectedFile = null;
             dropZone.querySelector('h3').innerText = 'ARRASTRAR ARCHIVO MP4 AQUÍ';
             dropZone.querySelector('p').innerText = 'o haga clic para seleccionar';
+            dropZone.querySelector('h3').innerText = 'ARRASTRA AUDIO O VIDEO AQUI';
         }
 
         function startProcessing() {
@@ -288,6 +309,7 @@
             // Call API to start
             fetch(`/start_process/${currentJobId}`, {
                 method: 'POST',
+                headers: getAuthHeaders(),
                 body: formData
             })
                 .then(res => res.json())
@@ -317,7 +339,10 @@
 
         async function pollStatus() {
             try {
-                const res = await fetch(`/status/${currentJobId}`);
+                const authHeaders = getAuthHeaders();
+                const res = await fetch(`/status/${currentJobId}`, {
+                    headers: authHeaders
+                });
                 const data = await res.json();
 
                 // Update Status Text
@@ -412,7 +437,7 @@
             try {
                 const response = await fetch('/analyze', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({
                         text: text,
                         prompt: prompt,
@@ -420,18 +445,15 @@
                         job_id: currentJobId
                     })
                 });
+                if (!response.ok) {
+                    const err = await response.json();
+                    throw new Error(err.detail || 'Error en análisis');
+                }
 
                 const data = await response.json();
                 container.classList.remove('hidden');
-                // Simple markdown-to-html conversion for the presentation
-                let formatted = data.analysis
-                    .replace(/### (.*)/g, '<h3>$1</h3>')
-                    .replace(/## (.*)/g, '<h2>$1</h2>')
-                    .replace(/\*\* (.*)\*\*/g, '<strong>$1</strong>')
-                    .replace(/\n\n/g, '<p></p>')
-                    .replace(/\n/g, '<br>');
-                
-                resultDiv.innerHTML = formatted;
+                resultDiv.style.whiteSpace = 'pre-wrap';
+                resultDiv.textContent = data.analysis || '';
                 resultDiv.scrollIntoView({ behavior: 'smooth' });
             } catch (e) {
                 alert("Error en el análisis: " + e);
@@ -451,7 +473,7 @@
             try {
                 const response = await fetch('/export', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({
                         job_id: currentJobId,
                         include_analysis: true

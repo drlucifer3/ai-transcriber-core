@@ -35,11 +35,23 @@ cd ai-transcriber-core
 pip install -r requirements.txt
 ```
 
-4. **Configurar API Key de OpenAI:**
-Edita `main.py` y reemplaza `YOUR_API_KEY_HERE` con tu clave:
-```python
-client = OpenAI(api_key="tu-clave-aqui")
+4. **Configurar variables de entorno:**
+Copia `.env.example` como `.env` y completa al menos:
+```bash
+OPENAI_API_KEY=tu-clave-aqui
 ```
+Opcionales de seguridad/operacion:
+```bash
+APP_API_TOKEN=token-opcional-para-acceso-remoto
+MAX_UPLOAD_MB=500
+APP_HOST=127.0.0.1
+APP_PORT=8002
+JOB_TTL_SECONDS=86400
+RATE_LIMIT_REQUESTS=30
+RATE_LIMIT_WINDOW_SECONDS=60
+```
+Si defines `APP_API_TOKEN`, el frontend debe enviarlo en header `X-API-Token`.
+Puedes guardarlo en el navegador con `localStorage.setItem('apiToken', 'tu-token')`.
 
 ## ▶️ Uso
 
@@ -57,8 +69,8 @@ uvicorn main:app --reload --port 8002
 http://127.0.0.1:8002
 ```
 
-3. **Transcribir un video:**
-   - Arrastra un archivo MP4 a la zona de carga
+3. **Transcribir audio o video:**
+   - Arrastra un archivo MP4, MP3, WAV, M4A, AAC, OGG, FLAC o WMA a la zona de carga
    - Selecciona modo de transcripción (Local/Cloud)
    - Selecciona modelo para resumen (GPT-3.5/GPT-4)
    - Opcionalmente marca "Eliminar video original al finalizar"
