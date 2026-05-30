@@ -1,15 +1,14 @@
 import os
-import shutil
 import ffmpeg
 import whisper
-import time
-import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from openai import OpenAI
 
 class TranscriptionService:
     def __init__(self, api_key=None, ffmpeg_path=None):
         self.client = OpenAI(api_key=api_key) if api_key else None
         self.ffmpeg_path = ffmpeg_path or self._find_ffmpeg()
+        self._local_models = {}
         
     def _find_ffmpeg(self):
         # Look for ffmpeg.exe in current directory or script directory
@@ -24,20 +23,23 @@ class TranscriptionService:
             
         return "ffmpeg" # Fallback to system path
 
-    def extract_audio(self, video_path, output_pattern, segment_time=600):
+    def extract_audio(self, video_path, output_pattern, segment_time=300):
         """
-        Extracts audio and splits into segments.
-        Using segment time (default 10 mins).
+        Extracts audio and splits into small, transcription-friendly segments.
+        Mono 16 kHz MP3 keeps files small and reduces upload/processing work.
         """
         try:
             stream = ffmpeg.input(video_path)
-            # q:a 4 is roughly 128kbps, vn means no video
             stream = stream.output(
                 output_pattern, 
                 f='segment', 
                 segment_time=str(segment_time), 
                 acodec='libmp3lame', 
-                **{'q:a': 4, 'vn': None}
+                ac=1,
+                ar=16000,
+                audio_bitrate='48k',
+                reset_timestamps=1,
+                **{'vn': None}
             )
             stream = stream.overwrite_output()
             stream.run(cmd=self.ffmpeg_path, capture_stdout=True, capture_stderr=True)
@@ -46,8 +48,13 @@ class TranscriptionService:
             stderr = e.stderr.decode('utf8') if e.stderr else "No stderr"
             raise Exception(f"FFmpeg error: {stderr}")
 
-    def transcribe_local(self, audio_files, model_name="base", progress_callback=None):
-        model = whisper.load_model(model_name)
+    def _get_local_model(self, model_name):
+        if model_name not in self._local_models:
+            self._local_models[model_name] = whisper.load_model(model_name)
+        return self._local_models[model_name]
+
+    def transcribe_local(self, audio_files, model_name="base", segment_time=300, progress_callback=None):
+        model = self._get_local_model(model_name)
         full_transcript = []
         full_segments = []
         
@@ -59,7 +66,7 @@ class TranscriptionService:
             result = model.transcribe(file)
             
             # Adjust timestamps based on segment index
-            offset = i * 600 # assuming 600s segments
+            offset = i * segment_time
             for seg in result.get("segments", []):
                 seg["start"] += offset
                 seg["end"] += offset
@@ -72,27 +79,36 @@ class TranscriptionService:
             "segments": full_segments
         }
 
-    def transcribe_cloud(self, audio_files, progress_callback=None):
+    def _transcribe_cloud_file(self, file):
+        with open(file, "rb") as f:
+            transcript = self.client.audio.transcriptions.create(
+                model="whisper-1",
+                file=f
+            )
+            return transcript.text
+
+    def transcribe_cloud(self, audio_files, progress_callback=None, max_workers=3):
         if not self.client:
             raise ValueError("OpenAI client not initialized (API Key missing)")
             
-        full_transcript = []
-        
         total = len(audio_files)
-        for i, file in enumerate(audio_files):
-            if progress_callback:
-                progress_callback(i + 1, total)
-                
-            with open(file, "rb") as f:
-                # Note: Whisper API doesn't return detailed segments easily with simple .create()
-                # for now we'll match original behavior but improve later if needed
-                transcript = self.client.audio.transcriptions.create(
-                    model="whisper-1", 
-                    file=f
-                )
-                full_transcript.append(transcript.text)
+        full_transcript = [""] * total
+        completed = 0
+        workers = max(1, min(max_workers, total))
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_index = {
+                executor.submit(self._transcribe_cloud_file, file): i
+                for i, file in enumerate(audio_files)
+            }
+            for future in as_completed(future_to_index):
+                index = future_to_index[future]
+                full_transcript[index] = future.result()
+                completed += 1
+                if progress_callback:
+                    progress_callback(completed, total)
                 
         return {
             "text": " ".join(full_transcript),
-            "segments": [] # Cloud API requires more params for segments
+            "segments": []
         }

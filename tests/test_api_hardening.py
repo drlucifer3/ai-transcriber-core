@@ -12,6 +12,7 @@ class TestAPIHardening(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         os.environ["OPENAI_API_KEY"] = "test-key"
+        os.environ["GOOGLE_API_KEY"] = "test-google-key"
         os.environ["APP_API_TOKEN"] = "test-token"
         os.environ["JOB_TTL_SECONDS"] = "1"
         os.environ["RATE_LIMIT_REQUESTS"] = "2"
@@ -59,11 +60,38 @@ class TestAPIHardening(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
+    def test_analyze_accepts_gemini_model(self):
+        response = self.client.post(
+            "/analyze",
+            json={
+                "text": "contenido",
+                "prompt": "resume",
+                "model": "gemini-1.5-flash",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_analyze_raises_error_if_gemini_key_is_missing(self):
+        with mock.patch.dict(os.environ, {"GOOGLE_API_KEY": ""}):
+            if "main" in sys.modules:
+                del sys.modules["main"]
+            main = importlib.import_module("main")
+            client = TestClient(main.app, headers={"X-API-Token": "test-token"})
+            response = client.post(
+                "/analyze",
+                json={
+                    "text": "contenido",
+                    "prompt": "resume",
+                    "model": "gemini-1.5-flash",
+                },
+            )
+            self.assertEqual(response.status_code, 502)
+
     def test_analyze_rate_limit(self):
         body = {
             "text": "contenido",
             "prompt": "resume",
-            "model": "gpt-4o",
+            "model": "gemini-1.5-flash",
         }
         first = self.client.post("/analyze", json=body)
         second = self.client.post("/analyze", json=body)
@@ -91,6 +119,27 @@ class TestAPIHardening(unittest.TestCase):
         response = self.client.get(f"/status/{job_id}")
         self.assertEqual(response.status_code, 404)
         self.assertNotIn(job_id, self.main.jobs)
+
+    def test_status_returns_processing_timings(self):
+        job_id = "job-with-timings"
+        self.main.jobs[job_id] = {
+            "id": job_id,
+            "status": "completed",
+            "stage": "finished",
+            "start_time": time.time(),
+            "file": "uploads/nonexistent.mp4",
+            "filename": "video.mp4",
+            "mode": "local",
+            "result": "texto",
+            "analysis": None,
+            "error": None,
+            "timings": {"audio_extraction_seconds": 1.25},
+        }
+
+        response = self.client.get(f"/status/{job_id}")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["timings"]["audio_extraction_seconds"], 1.25)
 
 
 if __name__ == "__main__":

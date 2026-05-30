@@ -53,6 +53,8 @@
                         style="width: 100%; padding: 10px; background: rgba(0,0,0,0.3); border: 1px solid #333; color: var(--text-primary); border-radius: 8px;">
                         <option value="gpt-3.5-turbo">GPT-3.5 Turbo</option>
                         <option value="gpt-4o">GPT-4o</option>
+                        <option value="gemini-1.5-pro">Gemini 1.5 Pro</option>
+                        <option value="gemini-1.5-flash">Gemini 1.5 Flash</option>
                     </select>
                 </div>
             </div>
@@ -87,7 +89,7 @@
                 ▶ INICIAR PROCESAMIENTO
             </button>
 
-            <button id="processButton" style="margin-top: 20px;" disabled class="hidden">INICIAR PROCESO</button>
+            <button id="processButton" style="margin-top: 20px;" onclick="startProcessing()" class="hidden">INICIAR PROCESO</button>
         </div>
 
         <!-- Processing Section -->
@@ -167,6 +169,10 @@
 
         const allowedExtensions = ['mp4', 'mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'wma'];
         const supportedFormatsLabel = 'MP4, MP3, WAV, M4A, AAC, OGG, FLAC o WMA';
+        const CHUNK_SIZE = 8 * 1024 * 1024;
+        const MAX_PARALLEL_UPLOADS = 2;
+        const MAX_CHUNK_RETRIES = 10;
+        const CHUNK_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
         let selectedFile = null;
         let currentJobId = null;
         let timerInterval;
@@ -227,57 +233,191 @@
             }
         }
 
-        function uploadFile(file) {
+        async function uploadFile(file) {
             // UI Updates
             document.getElementById('uploadProgress').classList.remove('hidden');
             processButton.classList.add('hidden'); // Hide start button during upload
             dropZone.style.pointerEvents = 'none';
             dropZone.style.opacity = '0.5';
 
-            const formData = new FormData();
-            formData.append('file', file);
-            formData.append('transcription_mode', transcriptionModeSelect.value);
-            formData.append('summary_model', document.getElementById('summaryModel').value);
+            const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+            const chunkProgress = new Array(totalChunks).fill(0);
+            const completedChunks = new Set();
+            updateUploadProgress(chunkProgress, file.size, totalChunks, "PREPARANDO");
 
-            const xhr = new XMLHttpRequest();
-            xhr.open('POST', '/upload', true);
-            const token = localStorage.getItem('apiToken');
-            if (token) {
-                xhr.setRequestHeader('X-API-Token', token);
+            try {
+                const initResponse = await fetch('/upload/init', {
+                    method: 'POST',
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({
+                        filename: file.name,
+                        file_size: file.size,
+                        total_chunks: totalChunks,
+                        chunk_size: CHUNK_SIZE,
+                        transcription_mode: transcriptionModeSelect.value
+                    })
+                });
+
+                if (!initResponse.ok) {
+                    const err = await initResponse.json().catch(() => ({}));
+                    throw new Error(err.detail || 'No se pudo iniciar la subida');
+                }
+
+                const { upload_id: uploadId } = await initResponse.json();
+                let nextChunk = 0;
+
+                async function worker() {
+                    while (nextChunk < totalChunks) {
+                        const chunkIndex = nextChunk;
+                        nextChunk += 1;
+                        if (completedChunks.has(chunkIndex)) continue;
+                        await uploadChunkWithRetries(uploadId, file, chunkIndex, totalChunks, chunkProgress, completedChunks);
+                    }
+                }
+
+                const workers = Array.from(
+                    { length: Math.min(MAX_PARALLEL_UPLOADS, totalChunks) },
+                    () => worker()
+                );
+                await Promise.all(workers);
+
+                updateUploadProgress(chunkProgress, file.size, totalChunks, "ENSAMBLANDO");
+                const completeResponse = await fetch(`/upload/complete/${uploadId}`, {
+                    method: 'POST',
+                    headers: getAuthHeaders()
+                });
+
+                if (!completeResponse.ok) {
+                    const err = await completeResponse.json().catch(() => ({}));
+                    throw new Error(err.detail || 'No se pudo completar la subida');
+                }
+
+                const data = await completeResponse.json();
+                currentJobId = data.job_id;
+
+                // Show Start Button instead of auto-switching
+                document.getElementById('uploadPercent').innerText = "100% - LISTO";
+                document.getElementById('uploadPercent').style.color = "var(--success)";
+                document.getElementById('uploadBar').style.background = "var(--success)";
+                document.getElementById('uploadBar').style.boxShadow = "0 0 20px var(--success)";
+                document.getElementById('btnStartProcess').classList.remove('hidden');
+            } catch (error) {
+                alert("Error al subir archivo: " + error.message);
+                resetUploadUI();
+            }
+        }
+
+        function updateUploadProgress(chunkProgress, totalBytes, totalChunks, label = "") {
+            const uploadedBytes = chunkProgress.reduce((sum, value) => sum + value, 0);
+            const percentComplete = Math.min(100, (uploadedBytes / totalBytes) * 100);
+            const uploadedChunks = chunkProgress.filter((value, index) => value >= Math.min(CHUNK_SIZE, totalBytes - (index * CHUNK_SIZE))).length;
+            const suffix = label ? ` - ${label}` : ` (${uploadedChunks}/${totalChunks})`;
+
+            document.getElementById('uploadBar').style.width = percentComplete + '%';
+            document.getElementById('uploadPercent').innerText = `${Math.floor(percentComplete)}%${suffix}`;
+        }
+
+        async function uploadChunkWithRetries(uploadId, file, chunkIndex, totalChunks, chunkProgress, completedChunks) {
+            let lastError;
+
+            for (let attempt = 1; attempt <= MAX_CHUNK_RETRIES; attempt++) {
+                try {
+                    chunkProgress[chunkIndex] = 0;
+                    updateUploadProgress(chunkProgress, file.size, totalChunks);
+                    await uploadSingleChunk(uploadId, file, chunkIndex, totalChunks, chunkProgress);
+                    completedChunks.add(chunkIndex);
+                    return;
+                } catch (error) {
+                    lastError = error;
+
+                    const serverReceived = await syncUploadStatus(uploadId, file, totalChunks, chunkProgress, completedChunks);
+                    if (serverReceived.has(chunkIndex)) {
+                        completedChunks.add(chunkIndex);
+                        return;
+                    }
+
+                    if (attempt < MAX_CHUNK_RETRIES) {
+                        updateUploadProgress(chunkProgress, file.size, totalChunks, `REINTENTO ${attempt}/${MAX_CHUNK_RETRIES}`);
+                        await new Promise((resolve) => setTimeout(resolve, Math.min(30000, 1000 * attempt)));
+                    }
+                }
             }
 
-            xhr.upload.onprogress = (e) => {
-                if (e.lengthComputable) {
-                    const percentComplete = (e.loaded / e.total) * 100;
-                    document.getElementById('uploadBar').style.width = percentComplete + '%';
-                    document.getElementById('uploadPercent').innerText = Math.floor(percentComplete) + '%';
+            throw lastError;
+        }
+
+        async function syncUploadStatus(uploadId, file, totalChunks, chunkProgress, completedChunks) {
+            try {
+                const response = await fetch(`/upload/status/${uploadId}`, {
+                    headers: getAuthHeaders()
+                });
+                if (!response.ok) return completedChunks;
+
+                const data = await response.json();
+                const received = new Set(data.received || []);
+                received.forEach((index) => {
+                    const start = index * CHUNK_SIZE;
+                    const end = Math.min(start + CHUNK_SIZE, file.size);
+                    chunkProgress[index] = end - start;
+                    completedChunks.add(index);
+                });
+                updateUploadProgress(chunkProgress, file.size, totalChunks);
+                return received;
+            } catch (_) {
+                return completedChunks;
+            }
+        }
+
+        function uploadSingleChunk(uploadId, file, chunkIndex, totalChunks, chunkProgress) {
+            return new Promise((resolve, reject) => {
+                const start = chunkIndex * CHUNK_SIZE;
+                const end = Math.min(start + CHUNK_SIZE, file.size);
+                const blob = file.slice(start, end);
+                const formData = new FormData();
+                formData.append('chunk_index', chunkIndex);
+                formData.append('chunk', blob, `${file.name}.part${chunkIndex}`);
+
+                const xhr = new XMLHttpRequest();
+                xhr.open('POST', `/upload/chunk/${uploadId}`, true);
+                xhr.timeout = CHUNK_REQUEST_TIMEOUT_MS;
+
+                const token = localStorage.getItem('apiToken');
+                if (token) {
+                    xhr.setRequestHeader('X-API-Token', token);
                 }
-            };
 
-            xhr.onload = function () {
-                if (xhr.status === 200) {
-                    const data = JSON.parse(xhr.responseText);
-                    currentJobId = data.job_id;
+                xhr.upload.onprogress = (e) => {
+                    if (e.lengthComputable) {
+                        chunkProgress[chunkIndex] = e.loaded;
+                        updateUploadProgress(chunkProgress, file.size, totalChunks);
+                    }
+                };
 
-                    // Show Start Button instead of auto-switching
-                    document.getElementById('uploadPercent').innerText = "100% - LISTO";
-                    document.getElementById('uploadPercent').style.color = "var(--success)";
-                    document.getElementById('uploadBar').style.background = "var(--success)";
-                    document.getElementById('uploadBar').style.boxShadow = "0 0 20px var(--success)";
+                xhr.onload = function () {
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        chunkProgress[chunkIndex] = blob.size;
+                        updateUploadProgress(chunkProgress, file.size, totalChunks);
+                        resolve();
+                    } else {
+                        let message = 'Error subiendo chunk';
+                        try {
+                            const data = JSON.parse(xhr.responseText);
+                            message = data.detail || message;
+                        } catch (_) {}
+                        reject(new Error(message));
+                    }
+                };
 
-                    document.getElementById('btnStartProcess').classList.remove('hidden');
-                } else {
-                    alert("Error al iniciar el procesamiento");
-                    resetUploadUI();
-                }
-            };
+                xhr.onerror = function () {
+                    reject(new Error('Error de conexión al subir chunk'));
+                };
 
-            xhr.onerror = function () {
-                alert("Error de conexión al subir archivo.");
-                resetUploadUI();
-            };
+                xhr.ontimeout = function () {
+                    reject(new Error('Tiempo de espera agotado al subir chunk'));
+                };
 
-            xhr.send(formData);
+                xhr.send(formData);
+            });
         }
 
         function resetUploadUI() {
@@ -286,6 +426,10 @@
             dropZone.style.pointerEvents = 'auto';
             dropZone.style.opacity = '1';
             document.getElementById('uploadBar').style.width = '0%';
+            document.getElementById('uploadBar').style.background = 'linear-gradient(90deg, var(--accent-cyan), var(--accent-purple))';
+            document.getElementById('uploadBar').style.boxShadow = '0 0 15px rgba(0, 243, 255, 0.5)';
+            document.getElementById('uploadPercent').style.color = 'var(--text-primary)';
+            document.getElementById('uploadPercent').innerText = '0%';
             document.getElementById('btnStartProcess').classList.add('hidden');
             selectedFile = null;
             dropZone.querySelector('h3').innerText = 'ARRASTRAR ARCHIVO MP4 AQUÍ';
@@ -312,10 +456,17 @@
                 headers: getAuthHeaders(),
                 body: formData
             })
-                .then(res => res.json())
+                .then(async res => {
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        throw new Error(data.detail || 'No se pudo iniciar el proceso');
+                    }
+                    return data;
+                })
                 .then(data => {
                     console.log("Proceso iniciado:", data);
                     // Start Polling
+                    if (pollInterval) clearInterval(pollInterval);
                     pollInterval = setInterval(pollStatus, 1000);
                 })
                 .catch(err => {
@@ -343,12 +494,29 @@
                 const res = await fetch(`/status/${currentJobId}`, {
                     headers: authHeaders
                 });
+
+                if (res.status === 404) {
+                    clearInterval(pollInterval);
+                    clearInterval(timerInterval);
+                    statusMessage.innerText = ">> JOB NO ENCONTRADO";
+                    alert("El proceso ya no existe en esta sesión. Recarga la página y vuelve a subir el archivo.");
+                    location.reload();
+                    return;
+                }
+
+                if (!res.ok) {
+                    throw new Error(`Error consultando estado (${res.status})`);
+                }
+
                 const data = await res.json();
 
                 // Update Status Text
                 if (data.stage === 'preparing') {
                     updateSteps(1);
                     statusMessage.innerText = ">> PREPARANDO AUDIO...";
+                } else if (data.stage === 'extracting_audio') {
+                    updateSteps(1);
+                    statusMessage.innerText = ">> EXTRAYENDO Y OPTIMIZANDO AUDIO...";
                 } else if (data.stage.startsWith('transcribing')) {
                     updateSteps(2);
                     statusMessage.innerText = `>> TRANSCRIBIENDO CHUNK ${data.current_chunk}/${data.total_chunks}...`;
