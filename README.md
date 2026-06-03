@@ -43,12 +43,14 @@ OPENAI_API_KEY=tu-clave-aqui
 Opcionales de seguridad/operacion:
 ```bash
 APP_API_TOKEN=token-opcional-para-acceso-remoto
-MAX_UPLOAD_MB=500
+MAX_UPLOAD_MB=6144
 APP_HOST=127.0.0.1
 APP_PORT=8002
 JOB_TTL_SECONDS=86400
 RATE_LIMIT_REQUESTS=30
 RATE_LIMIT_WINDOW_SECONDS=60
+UPLOAD_CHUNK_MB=16
+MAX_UPLOAD_CHUNKS=1000
 ```
 Si defines `APP_API_TOKEN`, el frontend debe enviarlo en header `X-API-Token`.
 Puedes guardarlo en el navegador con `localStorage.setItem('apiToken', 'tu-token')`.

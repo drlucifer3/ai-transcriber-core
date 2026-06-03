@@ -30,7 +30,7 @@
                 </div>
                 <h3>ARRASTRAR ARCHIVO MP4 AQUÍ</h3>
                 <p>o haga clic para seleccionar</p>
-                <input type="file" id="fileInput" accept=".mp4,.mp3,.wav,.m4a,.aac,.ogg,.flac,.wma,audio/*,video/mp4" style="display: none;">
+                <input type="file" id="fileInput" accept=".mp4,.mp3,.wav,.m4a,.aac,.ogg,.flac,.wma,.webm,audio/*,video/mp4,video/webm" style="display: none;">
             </div>
 
             <!-- Options -->
@@ -65,6 +65,26 @@
                 <label for="autoDelete" style="color: var(--text-secondary); font-size: 0.9rem; cursor: pointer;">
                     Eliminar video original al finalizar
                 </label>
+            </div>
+
+            <div style="margin-top: 22px; padding-top: 20px; border-top: 1px solid rgba(255,255,255,0.08);">
+                <label
+                    style="display: block; margin-bottom: 5px; color: var(--text-secondary); font-size: 0.8rem;">CAPTURA
+                    PARA TOMAR NOTAS</label>
+                <div style="display: flex; gap: 10px; margin-top: 10px;">
+                    <button id="btnStartNotes" onclick="startNoteCapture()" type="button"
+                        style="background: linear-gradient(45deg, var(--accent-purple), #00a8ff); color: white; flex: 1;">
+                        TOMAR NOTAS
+                    </button>
+                    <button id="btnStopNotes" onclick="stopNoteCapture()" type="button" class="hidden"
+                        style="background: linear-gradient(45deg, var(--error), #ff8a00); color: white; flex: 1;">
+                        DETENER Y TRANSCRIBIR
+                    </button>
+                </div>
+                <div id="noteStatus"
+                    style="margin-top: 10px; color: var(--text-secondary); font-family: 'JetBrains Mono'; font-size: 0.85rem;">
+                    Captura una pestaña, ventana o pantalla desde Chrome. Activa compartir audio cuando aparezca el permiso.
+                </div>
             </div>
 
             <!-- Upload Progress -->
@@ -166,10 +186,13 @@
         const timerDisplay = document.getElementById('timerDisplay');
         const statusMessage = document.getElementById('statusMessage');
         const transcriptionModeSelect = document.getElementById('transcriptionMode');
+        const noteStatus = document.getElementById('noteStatus');
+        const btnStartNotes = document.getElementById('btnStartNotes');
+        const btnStopNotes = document.getElementById('btnStopNotes');
 
-        const allowedExtensions = ['mp4', 'mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'wma'];
-        const supportedFormatsLabel = 'MP4, MP3, WAV, M4A, AAC, OGG, FLAC o WMA';
-        const CHUNK_SIZE = 8 * 1024 * 1024;
+        const allowedExtensions = ['mp4', 'mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'wma', 'webm'];
+        const supportedFormatsLabel = 'MP4, MP3, WAV, M4A, AAC, OGG, FLAC, WMA o WEBM';
+        const CHUNK_SIZE = 16 * 1024 * 1024;
         const MAX_PARALLEL_UPLOADS = 2;
         const MAX_CHUNK_RETRIES = 10;
         const CHUNK_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
@@ -178,11 +201,131 @@
         let timerInterval;
         let seconds = 0;
         let pollInterval;
+        let noteMediaRecorder = null;
+        let noteCaptureStream = null;
+        let noteRecordedChunks = [];
 
         function getAuthHeaders(baseHeaders = {}) {
             const token = localStorage.getItem('apiToken');
             if (!token) return baseHeaders;
             return { ...baseHeaders, 'X-API-Token': token };
+        }
+
+        async function startNoteCapture() {
+            if (!navigator.mediaDevices?.getDisplayMedia || !window.MediaRecorder) {
+                alert('Tu navegador no soporta captura de pestaña/ventana con audio.');
+                return;
+            }
+
+            btnStartNotes.disabled = true;
+            noteStatus.innerText = 'Elige una pestaña, ventana o pantalla y activa compartir audio...';
+
+            try {
+                noteCaptureStream = await navigator.mediaDevices.getDisplayMedia({
+                    video: true,
+                    audio: {
+                        echoCancellation: false,
+                        noiseSuppression: false,
+                        autoGainControl: false
+                    }
+                });
+
+                const audioTracks = noteCaptureStream.getAudioTracks();
+                if (!audioTracks.length) {
+                    stopNoteTracks();
+                    throw new Error('La fuente compartida no incluyó audio. Vuelve a iniciar y marca "Compartir audio".');
+                }
+
+                noteRecordedChunks = [];
+                const recorderStream = new MediaStream(audioTracks);
+                const mimeType = pickNoteMimeType();
+                noteMediaRecorder = new MediaRecorder(
+                    recorderStream,
+                    mimeType ? { mimeType } : undefined
+                );
+
+                noteMediaRecorder.ondataavailable = (event) => {
+                    if (event.data && event.data.size > 0) {
+                        noteRecordedChunks.push(event.data);
+                        noteStatus.innerText = `Grabando audio compartido... partes: ${noteRecordedChunks.length}`;
+                    }
+                };
+                noteMediaRecorder.onstop = processCapturedNotes;
+
+                noteCaptureStream.getVideoTracks().forEach((track) => {
+                    track.onended = () => {
+                        if (noteMediaRecorder && noteMediaRecorder.state === 'recording') {
+                            stopNoteCapture();
+                        }
+                    };
+                });
+
+                noteMediaRecorder.start(5000);
+                btnStartNotes.classList.add('hidden');
+                btnStopNotes.classList.remove('hidden');
+                noteStatus.innerText = 'Grabando audio compartido...';
+                startTimer();
+            } catch (error) {
+                alert('Error iniciando notas: ' + error.message);
+                resetNoteControls();
+            }
+        }
+
+        async function stopNoteCapture() {
+            if (!noteMediaRecorder || noteMediaRecorder.state !== 'recording') return;
+
+            btnStopNotes.disabled = true;
+            noteStatus.innerText = 'Preparando audio capturado...';
+            noteMediaRecorder.stop();
+            stopNoteTracks();
+        }
+
+        function pickNoteMimeType() {
+            const candidates = [
+                'audio/webm;codecs=opus',
+                'audio/webm',
+                'video/webm;codecs=opus',
+                'video/webm'
+            ];
+            return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || '';
+        }
+
+        function stopNoteTracks() {
+            if (!noteCaptureStream) return;
+            noteCaptureStream.getTracks().forEach((track) => track.stop());
+            noteCaptureStream = null;
+        }
+
+        async function processCapturedNotes() {
+            clearInterval(timerInterval);
+            if (!noteRecordedChunks.length) {
+                alert('No se capturó audio. Repite el proceso activando compartir audio.');
+                resetNoteControls();
+                return;
+            }
+
+            const blob = new Blob(noteRecordedChunks, { type: noteRecordedChunks[0].type || 'video/webm' });
+            if (!blob.size) {
+                alert('La grabación quedó vacía. Revisa que la fuente compartida tenga audio.');
+                resetNoteControls();
+                return;
+            }
+
+            const filename = `notas_${new Date().toISOString().replace(/[:.]/g, '-')}.webm`;
+            const file = new File([blob], filename, { type: blob.type || 'video/webm' });
+            noteStatus.innerText = 'Subiendo notas para transcribir...';
+            await uploadFile(file, { autoStart: true });
+        }
+
+        function resetNoteControls() {
+            btnStartNotes.disabled = false;
+            btnStopNotes.disabled = false;
+            btnStartNotes.classList.remove('hidden');
+            btnStopNotes.classList.add('hidden');
+            noteMediaRecorder = null;
+            noteRecordedChunks = [];
+            stopNoteTracks();
+            noteStatus.innerText = 'Captura una pestaña, ventana o pantalla desde Chrome. Activa compartir audio cuando aparezca el permiso.';
         }
 
         // Drag & Drop functionality
@@ -233,7 +376,7 @@
             }
         }
 
-        async function uploadFile(file) {
+        async function uploadFile(file, options = {}) {
             // UI Updates
             document.getElementById('uploadProgress').classList.remove('hidden');
             processButton.classList.add('hidden'); // Hide start button during upload
@@ -300,7 +443,13 @@
                 document.getElementById('uploadPercent').style.color = "var(--success)";
                 document.getElementById('uploadBar').style.background = "var(--success)";
                 document.getElementById('uploadBar').style.boxShadow = "0 0 20px var(--success)";
-                document.getElementById('btnStartProcess').classList.remove('hidden');
+                if (options.autoStart) {
+                    document.getElementById('btnStartProcess').classList.add('hidden');
+                    resetNoteControls();
+                    startProcessing();
+                } else {
+                    document.getElementById('btnStartProcess').classList.remove('hidden');
+                }
             } catch (error) {
                 alert("Error al subir archivo: " + error.message);
                 resetUploadUI();
@@ -471,7 +620,9 @@
                 })
                 .catch(err => {
                     alert("Error iniciando proceso: " + err);
-                    location.reload();
+                    clearInterval(timerInterval);
+                    processingCard.classList.add('hidden');
+                    uploadCard.classList.remove('hidden');
                 });
         }
 
@@ -500,7 +651,8 @@
                     clearInterval(timerInterval);
                     statusMessage.innerText = ">> JOB NO ENCONTRADO";
                     alert("El proceso ya no existe en esta sesión. Recarga la página y vuelve a subir el archivo.");
-                    location.reload();
+                    processingCard.classList.add('hidden');
+                    uploadCard.classList.remove('hidden');
                     return;
                 }
 
@@ -511,7 +663,14 @@
                 const data = await res.json();
 
                 // Update Status Text
-                if (data.stage === 'preparing') {
+                if (data.status === 'failed') {
+                    clearInterval(pollInterval);
+                    clearInterval(timerInterval);
+                    alert("Error en el proceso: " + data.error);
+                    statusMessage.innerText = ">> ERROR EN EL PROCESO";
+                    processingCard.classList.add('hidden');
+                    uploadCard.classList.remove('hidden');
+                } else if (data.stage === 'preparing') {
                     updateSteps(1);
                     statusMessage.innerText = ">> PREPARANDO AUDIO...";
                 } else if (data.stage === 'extracting_audio') {
@@ -524,11 +683,6 @@
                     updateSteps(3);
                     statusMessage.innerText = ">> FINALIZADO";
                     finishJob(data.result);
-                } else if (data.status === 'failed') {
-                    clearInterval(pollInterval);
-                    clearInterval(timerInterval);
-                    alert("Error en el proceso: " + data.error);
-                    location.reload();
                 }
 
             } catch (e) {

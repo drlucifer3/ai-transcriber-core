@@ -8,6 +8,7 @@ import time
 import sys
 import re
 import math
+import subprocess
 from contextlib import asynccontextmanager
 from typing import Optional
 from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form, Request
@@ -44,6 +45,7 @@ ALLOWED_SUMMARY_MODELS = {"gpt-4o", "gpt-4o-mini", "gpt-3.5-turbo", "gemini-1.5-
 TRANSCRIPTION_SEGMENT_SECONDS = int(os.getenv("TRANSCRIPTION_SEGMENT_SECONDS", "300"))
 LOCAL_WHISPER_MODEL = os.getenv("LOCAL_WHISPER_MODEL", "base")
 CLOUD_TRANSCRIPTION_WORKERS = int(os.getenv("CLOUD_TRANSCRIPTION_WORKERS", "3"))
+NOTE_CAPTURE_SEGMENT_SECONDS = int(os.getenv("NOTE_CAPTURE_SEGMENT_SECONDS", "60"))
 ALLOWED_UPLOAD_EXTENSIONS = {
     ".mp4",
     ".mp3",
@@ -53,11 +55,13 @@ ALLOWED_UPLOAD_EXTENSIONS = {
     ".ogg",
     ".flac",
     ".wma",
+    ".webm",
 }
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _cleanup_orphan_upload_parts()
+    _cleanup_orphan_note_parts()
     yield
 
 app = FastAPI(title="AI Transcriber Core - Student Edition", lifespan=lifespan)
@@ -82,8 +86,10 @@ app.mount("/static", StaticFiles(directory=resource_path("static")), name="stati
 jobs = {}
 rate_limit_store = {}
 upload_sessions = {}
+note_sessions = {}
 
 CHUNK_UPLOAD_DIR = os.path.join("uploads", "chunk_uploads")
+NOTES_DIR = os.path.join("uploads", "live_notes")
 DEFAULT_CHUNK_BYTES = int(os.getenv("UPLOAD_CHUNK_MB", "8")) * 1024 * 1024
 MAX_UPLOAD_CHUNKS = int(os.getenv("MAX_UPLOAD_CHUNKS", "1000"))
 
@@ -102,6 +108,10 @@ class ChunkUploadInitRequest(BaseModel):
     file_size: int
     total_chunks: int
     chunk_size: int = DEFAULT_CHUNK_BYTES
+    transcription_mode: str = "local"
+
+class NoteStartRequest(BaseModel):
+    device_name: str
     transcription_mode: str = "local"
 
 def _extract_bearer_token(auth_header: Optional[str]) -> Optional[str]:
@@ -164,6 +174,23 @@ def _cleanup_expired_jobs():
             except Exception:
                 pass
 
+    expired_note_ids = [
+        note_id for note_id, session in note_sessions.items()
+        if (now - session.get("start_time", now)) > JOB_TTL_SECONDS
+    ]
+
+    for note_id in expired_note_ids:
+        session = note_sessions.pop(note_id, None)
+        if not session:
+            continue
+        _stop_recording_process(session.get("process"))
+        note_dir = session.get("dir")
+        if note_dir and os.path.exists(note_dir):
+            try:
+                shutil.rmtree(note_dir)
+            except Exception:
+                pass
+
 def _cleanup_orphan_upload_parts():
     if not os.path.exists(CHUNK_UPLOAD_DIR):
         return
@@ -174,6 +201,17 @@ def _cleanup_orphan_upload_parts():
         if name in active_upload_ids or not os.path.isdir(upload_dir):
             continue
         _remove_dir_best_effort(upload_dir)
+
+def _cleanup_orphan_note_parts():
+    if not os.path.exists(NOTES_DIR):
+        return
+
+    active_note_ids = set(note_sessions.keys())
+    for name in os.listdir(NOTES_DIR):
+        note_dir = os.path.join(NOTES_DIR, name)
+        if name in active_note_ids or not os.path.isdir(note_dir):
+            continue
+        _remove_dir_best_effort(note_dir)
 
 def _enforce_rate_limit(request: Request, scope: str, limit: Optional[int] = None, window_seconds: Optional[int] = None):
     client_host = request.client.host if request.client else "unknown"
@@ -269,10 +307,286 @@ def _received_chunk_indexes(upload_id: str, session: dict) -> set[int]:
 def _record_timing(job: dict, name: str, started_at: float):
     job.setdefault("timings", {})[name] = round(time.perf_counter() - started_at, 2)
 
+def _parse_dshow_audio_devices(ffmpeg_output: str) -> list[dict]:
+    devices = []
+    current_device = None
+    for line in ffmpeg_output.splitlines():
+        device_match = re.search(r'"(.+?)"\s+\(audio\)', line)
+        if device_match:
+            current_device = {"label": device_match.group(1), "value": device_match.group(1)}
+            devices.append(current_device)
+            continue
+
+        alt_match = re.search(r'Alternative name "(.+?)"', line)
+        if alt_match and current_device:
+            current_device["value"] = alt_match.group(1)
+            current_device = None
+    return devices
+
+def _list_audio_capture_devices() -> list[dict]:
+    command = [
+        transcription_service.ffmpeg_path,
+        "-hide_banner",
+        "-list_devices",
+        "true",
+        "-f",
+        "dshow",
+        "-i",
+        "dummy",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+    output = f"{result.stdout}\n{result.stderr}"
+    return _parse_dshow_audio_devices(output)
+
+def _read_text_best_effort(path: str) -> str:
+    if not path or not os.path.exists(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as file:
+            return file.read().strip()
+    except Exception:
+        return ""
+
+def _stop_recording_process(process):
+    if not process or process.poll() is not None:
+        return
+
+    try:
+        if process.stdin:
+            process.stdin.write(b"q\n")
+            process.stdin.flush()
+        process.wait(timeout=5)
+        return
+    except Exception:
+        pass
+
+    try:
+        process.terminate()
+        process.wait(timeout=5)
+    except Exception:
+        try:
+            process.kill()
+        except Exception:
+            pass
+
+def _register_note_job(session_id: str, session: dict):
+    jobs[session_id] = {
+        'id': session_id,
+        'status': 'completed',
+        'stage': 'finished',
+        'start_time': session.get("start_time", time.time()),
+        'file': None,
+        'filename': f"notas_{session_id}.mp3",
+        'mode': session.get("mode", "local"),
+        'result': session.get("result"),
+        'analysis': None,
+        'error': None,
+        'timings': session.get("timings", {})
+    }
+
+def _transcribe_note_session(session_id: str):
+    session = note_sessions.get(session_id)
+    if not session:
+        return
+
+    try:
+        processing_started_at = time.perf_counter()
+        note_dir = session["dir"]
+        audio_files = sorted(
+            os.path.join(note_dir, name)
+            for name in os.listdir(note_dir)
+            if name.endswith(".mp3") and os.path.getsize(os.path.join(note_dir, name)) > 0
+        )
+        session["total_chunks"] = len(audio_files)
+        if not audio_files:
+            raise RuntimeError("No se capturó audio. Revisa que el dispositivo elegido esté recibiendo sonido.")
+
+        def progress(current, total):
+            session["current_chunk"] = current
+            session["stage"] = f"transcribing_{current}_of_{total}"
+
+        transcription_started_at = time.perf_counter()
+        if session["mode"] == "local":
+            result = transcription_service.transcribe_local(
+                audio_files,
+                model_name=LOCAL_WHISPER_MODEL,
+                segment_time=NOTE_CAPTURE_SEGMENT_SECONDS,
+                progress_callback=progress
+            )
+        else:
+            result = transcription_service.transcribe_cloud(
+                audio_files,
+                progress_callback=progress,
+                max_workers=CLOUD_TRANSCRIPTION_WORKERS
+            )
+
+        session["timings"]["transcription_seconds"] = round(time.perf_counter() - transcription_started_at, 2)
+        session["timings"]["total_processing_seconds"] = round(time.perf_counter() - processing_started_at, 2)
+        session["result"] = result["text"]
+        session["status"] = "completed"
+        session["stage"] = "finished"
+        _register_note_job(session_id, session)
+        _remove_dir_best_effort(note_dir)
+    except Exception as e:
+        session["status"] = "failed"
+        session["stage"] = "failed"
+        session["error"] = str(e)
+
 @app.get("/")
 async def read_root():
     with open(resource_path("static/index.html"), "r", encoding="utf-8") as f:
         return HTMLResponse(content=f.read())
+
+@app.get("/notes/devices")
+def get_note_devices(request: Request):
+    _cleanup_expired_jobs()
+    _enforce_api_access(request)
+    _enforce_rate_limit(request, scope="notes_devices", limit=20, window_seconds=60)
+
+    try:
+        devices = _list_audio_capture_devices()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"No se pudieron leer dispositivos de audio: {e}")
+
+    return {"devices": devices}
+
+@app.post("/notes/start")
+def start_note_capture(request: Request, req: NoteStartRequest):
+    _cleanup_expired_jobs()
+    _enforce_api_access(request)
+    _enforce_rate_limit(request, scope="notes_start", limit=20, window_seconds=60)
+
+    device_name = (req.device_name or "").strip()
+    if not device_name:
+        raise HTTPException(status_code=400, detail="Selecciona un dispositivo de audio")
+    if req.transcription_mode not in ALLOWED_TRANSCRIPTION_MODES:
+        raise HTTPException(status_code=400, detail="Modo de transcripción inválido")
+
+    session_id = str(uuid.uuid4())
+    note_dir = os.path.join(NOTES_DIR, session_id)
+    os.makedirs(note_dir, exist_ok=True)
+    output_pattern = os.path.join(note_dir, "chunk_%03d.mp3")
+    ffmpeg_log_path = os.path.join(note_dir, "ffmpeg_error.log")
+    command = [
+        transcription_service.ffmpeg_path,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "dshow",
+        "-i",
+        f"audio={device_name}",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-b:a",
+        "48k",
+        "-f",
+        "segment",
+        "-segment_time",
+        str(NOTE_CAPTURE_SEGMENT_SECONDS),
+        "-reset_timestamps",
+        "1",
+        "-y",
+        output_pattern,
+    ]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    try:
+        ffmpeg_log = open(ffmpeg_log_path, "w", encoding="utf-8", errors="replace")
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=ffmpeg_log,
+            creationflags=creationflags
+        )
+        ffmpeg_log.close()
+    except Exception as e:
+        _remove_dir_best_effort(note_dir)
+        raise HTTPException(status_code=500, detail=f"No se pudo iniciar la captura: {e}")
+
+    time.sleep(0.5)
+    if process.poll() is not None:
+        error_detail = _read_text_best_effort(ffmpeg_log_path)
+        _remove_dir_best_effort(note_dir)
+        raise HTTPException(
+            status_code=500,
+            detail=error_detail or "FFmpeg se detuvo al iniciar. Revisa el dispositivo seleccionado."
+        )
+
+    note_sessions[session_id] = {
+        "id": session_id,
+        "status": "recording",
+        "stage": "recording",
+        "start_time": time.time(),
+        "device": device_name,
+        "mode": req.transcription_mode,
+        "dir": note_dir,
+        "ffmpeg_log": ffmpeg_log_path,
+        "process": process,
+        "result": None,
+        "error": None,
+        "current_chunk": 0,
+        "total_chunks": 0,
+        "timings": {},
+    }
+
+    return {"session_id": session_id, "status": "recording"}
+
+@app.post("/notes/stop/{session_id}")
+def stop_note_capture(request: Request, session_id: str, background_tasks: BackgroundTasks):
+    _cleanup_expired_jobs()
+    _enforce_api_access(request)
+    _enforce_rate_limit(request, scope="notes_stop", limit=30, window_seconds=60)
+
+    session = note_sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Sesión de notas no encontrada")
+    if session["status"] not in {"recording", "failed"}:
+        return {"message": "La sesión ya está en procesamiento", "status": session["status"]}
+
+    recording_seconds = round(time.time() - session.get("start_time", time.time()), 2)
+    _stop_recording_process(session.get("process"))
+    session["process"] = None
+    session["status"] = "processing"
+    session["stage"] = "preparing"
+    session["timings"]["recording_seconds"] = recording_seconds
+    background_tasks.add_task(_transcribe_note_session, session_id)
+    return {"message": "Captura detenida. Transcripción iniciada", "status": "processing"}
+
+@app.get("/notes/status/{session_id}")
+def get_note_status(request: Request, session_id: str):
+    _cleanup_expired_jobs()
+    _enforce_api_access(request)
+
+    session = note_sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Sesión de notas no encontrada")
+
+    if session["status"] == "recording":
+        note_dir = session["dir"]
+        if os.path.exists(note_dir):
+            session["total_chunks"] = len([name for name in os.listdir(note_dir) if name.endswith(".mp3")])
+        process = session.get("process")
+        if process and process.poll() is not None and session.get("total_chunks", 0) == 0:
+            session["status"] = "failed"
+            session["stage"] = "failed"
+            error_detail = _read_text_best_effort(session.get("ffmpeg_log"))
+            session["error"] = error_detail or "FFmpeg se detuvo sin capturar audio. Revisa el dispositivo seleccionado."
+
+    return {
+        "session_id": session_id,
+        "status": session["status"],
+        "stage": session["stage"],
+        "device": session["device"],
+        "current_chunk": session.get("current_chunk", 0),
+        "total_chunks": session.get("total_chunks", 0),
+        "result": session.get("result"),
+        "error": session.get("error"),
+        "timings": session.get("timings", {}),
+    }
 
 @app.post("/upload")
 def upload_video(request: Request, file: UploadFile = File(...), transcription_mode: str = Form("local")):
@@ -497,10 +811,10 @@ def start_process(request: Request, job_id: str, background_tasks: BackgroundTas
     job['stage'] = 'preparing'
     
     def process_task():
+        chunks_dir = os.path.join("uploads", f"chunks_{job_id}")
         try:
             job_started_at = time.perf_counter()
             # 1. Chunking
-            chunks_dir = os.path.join("uploads", f"chunks_{job_id}")
             if not os.path.exists(chunks_dir): os.makedirs(chunks_dir)
             
             chunk_pattern = os.path.join(chunks_dir, "chunk_%03d.mp3")
@@ -542,15 +856,23 @@ def start_process(request: Request, job_id: str, background_tasks: BackgroundTas
             job['stage'] = 'finished'
             _record_timing(job, "total_processing_seconds", job_started_at)
             
-            # Cleanup chunks
-            if os.path.exists(chunks_dir):
-                shutil.rmtree(chunks_dir)
+            _remove_dir_best_effort(chunks_dir)
             if auto_delete and os.path.exists(job['file']):
-                os.remove(job['file'])
+                try:
+                    os.remove(job['file'])
+                except Exception:
+                    pass
              
         except Exception as e:
-            job['status'] = 'failed'
-            job['error'] = str(e)
+            if job.get('status') == 'completed' and job.get('result'):
+                job['stage'] = 'finished'
+                job['error'] = None
+                _remove_dir_best_effort(chunks_dir)
+            else:
+                job['status'] = 'failed'
+                job['stage'] = 'failed'
+                job['error'] = str(e)
+                _remove_dir_best_effort(chunks_dir)
 
     background_tasks.add_task(process_task)
     return {"message": "Proceso iniciado"}
