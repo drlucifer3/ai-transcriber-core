@@ -9,6 +9,7 @@ import sys
 import re
 import math
 import subprocess
+from threading import Lock
 from contextlib import asynccontextmanager
 from typing import Optional
 from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form, Request
@@ -166,13 +167,21 @@ def _cleanup_expired_jobs():
     ]
 
     for upload_id in expired_upload_ids:
-        upload_sessions.pop(upload_id, None)
+        session = upload_sessions.pop(upload_id, None)
         upload_dir = os.path.join(CHUNK_UPLOAD_DIR, upload_id)
         if os.path.exists(upload_dir):
             try:
                 shutil.rmtree(upload_dir)
             except Exception:
                 pass
+        if session:
+            for path_key in ("assembly_path", "final_path"):
+                path = session.get(path_key)
+                if path and os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except Exception:
+                        pass
 
     expired_note_ids = [
         note_id for note_id, session in note_sessions.items()
@@ -193,6 +202,16 @@ def _cleanup_expired_jobs():
 
 def _cleanup_orphan_upload_parts():
     if not os.path.exists(CHUNK_UPLOAD_DIR):
+        orphan_uploads = [
+            os.path.join("uploads", name)
+            for name in os.listdir("uploads")
+            if name.endswith(".uploading")
+        ] if os.path.exists("uploads") else []
+        for path in orphan_uploads:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
         return
 
     active_upload_ids = set(upload_sessions.keys())
@@ -201,6 +220,16 @@ def _cleanup_orphan_upload_parts():
         if name in active_upload_ids or not os.path.isdir(upload_dir):
             continue
         _remove_dir_best_effort(upload_dir)
+
+    if os.path.exists("uploads"):
+        for name in os.listdir("uploads"):
+            if not name.endswith(".uploading"):
+                continue
+            path = os.path.join("uploads", name)
+            try:
+                os.remove(path)
+            except Exception:
+                pass
 
 def _cleanup_orphan_note_parts():
     if not os.path.exists(NOTES_DIR):
@@ -291,18 +320,37 @@ def _received_chunk_indexes(upload_id: str, session: dict) -> set[int]:
         return received
 
     total_chunks = session["total_chunks"]
-    for filename in os.listdir(upload_dir):
-        if not filename.endswith(".part"):
-            continue
-        try:
-            index = int(filename[:-5])
-        except ValueError:
-            continue
-        if 0 <= index < total_chunks:
-            received.add(index)
+    marker_dir = os.path.join(upload_dir, "received")
+    if os.path.exists(marker_dir):
+        for filename in os.listdir(marker_dir):
+            if not filename.endswith(".ok"):
+                continue
+            try:
+                index = int(filename[:-3])
+            except ValueError:
+                continue
+            if 0 <= index < total_chunks:
+                received.add(index)
+
+    if not received:
+        for filename in os.listdir(upload_dir):
+            if not filename.endswith(".part"):
+                continue
+            try:
+                index = int(filename[:-5])
+            except ValueError:
+                continue
+            if 0 <= index < total_chunks:
+                received.add(index)
 
     session["received"] = received
     return received
+
+def _create_sized_file(path: str, file_size: int):
+    with open(path, "wb") as file:
+        if file_size > 0:
+            file.seek(file_size - 1)
+            file.write(b"\0")
 
 def _record_timing(job: dict, name: str, started_at: float):
     job.setdefault("timings", {})[name] = round(time.perf_counter() - started_at, 2)
@@ -652,19 +700,31 @@ def init_chunk_upload(request: Request, req: ChunkUploadInitRequest):
     if expected_chunks != req.total_chunks:
         raise HTTPException(status_code=400, detail="Metadatos de chunks inconsistentes")
 
+    os.makedirs("uploads", exist_ok=True)
     upload_id = str(uuid.uuid4())
     upload_dir = os.path.join(CHUNK_UPLOAD_DIR, upload_id)
+    marker_dir = os.path.join(upload_dir, "received")
     os.makedirs(upload_dir, exist_ok=True)
+    os.makedirs(marker_dir, exist_ok=True)
+
+    job_id = str(uuid.uuid4())
+    final_path = os.path.join("uploads", f"{job_id}_{safe_filename}")
+    assembly_path = f"{final_path}.uploading"
+    _create_sized_file(assembly_path, req.file_size)
 
     upload_sessions[upload_id] = {
         "id": upload_id,
+        "job_id": job_id,
         "filename": safe_filename,
         "file_size": req.file_size,
         "total_chunks": req.total_chunks,
         "chunk_size": req.chunk_size,
         "mode": req.transcription_mode,
+        "final_path": final_path,
+        "assembly_path": assembly_path,
         "start_time": time.time(),
         "received": set(),
+        "lock": Lock(),
     }
 
     return {
@@ -693,29 +753,49 @@ def upload_chunk(
         raise HTTPException(status_code=400, detail="Índice de chunk inválido")
 
     upload_dir = os.path.join(CHUNK_UPLOAD_DIR, upload_id)
+    marker_dir = os.path.join(upload_dir, "received")
     os.makedirs(upload_dir, exist_ok=True)
-    part_path = os.path.join(upload_dir, f"{chunk_index:06d}.part")
-    tmp_path = f"{part_path}.tmp"
+    os.makedirs(marker_dir, exist_ok=True)
+    marker_path = os.path.join(marker_dir, f"{chunk_index:06d}.ok")
+    tmp_marker_path = f"{marker_path}.tmp"
+    assembly_path = session["assembly_path"]
 
     max_chunk_size = session["chunk_size"]
     bytes_written = 0
+    expected_size = min(max_chunk_size, session["file_size"] - (chunk_index * max_chunk_size))
+    offset = chunk_index * max_chunk_size
 
     try:
-        with open(tmp_path, "wb") as buffer:
-            while True:
-                data = chunk.file.read(1024 * 1024)
-                if not data:
-                    break
-                bytes_written += len(data)
-                if bytes_written > max_chunk_size:
-                    raise HTTPException(status_code=413, detail="Chunk demasiado grande")
-                buffer.write(data)
-        os.replace(tmp_path, part_path)
-        session["received"].add(chunk_index)
-        session["start_time"] = time.time()
+        with session["lock"]:
+            if chunk_index in session["received"] or os.path.exists(marker_path):
+                session["received"].add(chunk_index)
+                return {
+                    "received": len(session["received"]),
+                    "total_chunks": total_chunks,
+                }
+
+            with open(assembly_path, "r+b") as buffer:
+                buffer.seek(offset)
+                while True:
+                    data = chunk.file.read(1024 * 1024)
+                    if not data:
+                        break
+                    bytes_written += len(data)
+                    if bytes_written > max_chunk_size:
+                        raise HTTPException(status_code=413, detail="Chunk demasiado grande")
+                    buffer.write(data)
+
+            if bytes_written != expected_size:
+                raise HTTPException(status_code=400, detail="Tamaño de chunk inválido")
+
+            with open(tmp_marker_path, "w", encoding="ascii") as marker:
+                marker.write(str(bytes_written))
+            os.replace(tmp_marker_path, marker_path)
+            session["received"].add(chunk_index)
+            session["start_time"] = time.time()
     except Exception as e:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+        if os.path.exists(tmp_marker_path):
+            os.remove(tmp_marker_path)
         if isinstance(e, HTTPException):
             raise e
         raise HTTPException(status_code=500, detail=f"Error guardando chunk: {e}")
@@ -760,28 +840,19 @@ def complete_chunk_upload(request: Request, upload_id: str):
     if len(received) != total_chunks:
         raise HTTPException(status_code=400, detail="Faltan chunks por subir")
 
-    uploads_dir = "uploads"
-    os.makedirs(uploads_dir, exist_ok=True)
-
-    job_id = str(uuid.uuid4())
-    final_path = os.path.join(uploads_dir, f"{job_id}_{session['filename']}")
+    job_id = session["job_id"]
+    final_path = session["final_path"]
+    assembly_path = session["assembly_path"]
     upload_dir = os.path.join(CHUNK_UPLOAD_DIR, upload_id)
-    bytes_written = 0
     upload_completed = False
 
     try:
-        with open(final_path, "wb") as final_file:
-            for index in range(total_chunks):
-                part_path = os.path.join(upload_dir, f"{index:06d}.part")
-                if not os.path.exists(part_path):
-                    raise HTTPException(status_code=400, detail=f"Falta el chunk {index}")
-                with open(part_path, "rb") as part_file:
-                    shutil.copyfileobj(part_file, final_file, length=1024 * 1024)
-                bytes_written += os.path.getsize(part_path)
-
-        if bytes_written != session["file_size"]:
+        if not os.path.exists(assembly_path):
+            raise HTTPException(status_code=400, detail="Archivo temporal de subida no encontrado")
+        if os.path.getsize(assembly_path) != session["file_size"]:
             raise HTTPException(status_code=400, detail="El tamaño final no coincide con el archivo original")
 
+        os.replace(assembly_path, final_path)
         _register_uploaded_job(job_id, final_path, session["filename"], session["mode"])
         upload_sessions.pop(upload_id, None)
         upload_completed = True

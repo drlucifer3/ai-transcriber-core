@@ -56,6 +56,28 @@ class TestTranscriptionService(unittest.TestCase):
 
         self.assertEqual(result["text"], "chunk_000.mp3 chunk_001.mp3 chunk_002.mp3")
 
+    def test_local_transcription_skips_empty_audio_tensor_chunks(self):
+        service = TranscriptionService(api_key=None, ffmpeg_path="ffmpeg")
+        fake_model = mock.Mock()
+        fake_model.transcribe.side_effect = [
+            {"text": "primera parte", "segments": [{"start": 0, "end": 1}]},
+            RuntimeError(
+                "cannot reshape tensor of 0 elements into shape [1, 0, 8, -1] "
+                "because the unspecified dimension size -1 can be any value and is ambiguous"
+            ),
+            {"text": "ultima parte", "segments": [{"start": 0, "end": 2}]},
+        ]
+
+        with mock.patch.object(service, "_get_local_model", return_value=fake_model):
+            result = service.transcribe_local(
+                ["chunk_000.mp3", "chunk_001.mp3", "chunk_002.mp3"],
+                segment_time=300,
+            )
+
+        self.assertEqual(result["text"], "primera parte ultima parte")
+        self.assertEqual(result["skipped_empty_chunks"], 1)
+        self.assertEqual(result["segments"][1]["start"], 600)
+
 
 if __name__ == "__main__":
     unittest.main()

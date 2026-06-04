@@ -30,6 +30,7 @@ class TestAPIHardening(unittest.TestCase):
     def setUp(self):
         self.main.jobs.clear()
         self.main.rate_limit_store.clear()
+        self.main.upload_sessions.clear()
         self.main.note_sessions.clear()
 
     def test_upload_rejects_unsupported_formats(self):
@@ -61,6 +62,45 @@ class TestAPIHardening(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("job_id", response.json())
+
+    def test_chunk_upload_writes_final_file_without_reassembly_parts(self):
+        init_response = self.client.post(
+            "/upload/init",
+            json={
+                "filename": "video.mp4",
+                "file_size": 8,
+                "total_chunks": 2,
+                "chunk_size": 4,
+                "transcription_mode": "local",
+            },
+        )
+        self.assertEqual(init_response.status_code, 200)
+        upload_id = init_response.json()["upload_id"]
+
+        first = self.client.post(
+            f"/upload/chunk/{upload_id}",
+            data={"chunk_index": "1"},
+            files={"chunk": ("video.mp4.part1", b"efgh", "application/octet-stream")},
+        )
+        second = self.client.post(
+            f"/upload/chunk/{upload_id}",
+            data={"chunk_index": "0"},
+            files={"chunk": ("video.mp4.part0", b"abcd", "application/octet-stream")},
+        )
+        complete = self.client.post(f"/upload/complete/{upload_id}")
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(complete.status_code, 200)
+
+        job_id = complete.json()["job_id"]
+        final_path = self.main.jobs[job_id]["file"]
+        with open(final_path, "rb") as file:
+            self.assertEqual(file.read(), b"abcdefgh")
+        self.assertFalse(os.path.exists(os.path.join("uploads", "chunk_uploads", upload_id, "000000.part")))
+
+        if os.path.exists(final_path):
+            os.remove(final_path)
 
     def test_analyze_rejects_invalid_model(self):
         response = self.client.post(

@@ -53,17 +53,31 @@ class TranscriptionService:
             self._local_models[model_name] = whisper.load_model(model_name)
         return self._local_models[model_name]
 
+    def _is_empty_audio_error(self, error):
+        message = str(error).lower()
+        return (
+            "cannot reshape tensor of 0 elements" in message
+            or "0 elements" in message and "ambiguous" in message
+        )
+
     def transcribe_local(self, audio_files, model_name="base", segment_time=300, progress_callback=None):
         model = self._get_local_model(model_name)
         full_transcript = []
         full_segments = []
+        skipped_empty = 0
         
         total = len(audio_files)
         for i, file in enumerate(audio_files):
             if progress_callback:
                 progress_callback(i + 1, total)
                 
-            result = model.transcribe(file)
+            try:
+                result = model.transcribe(file)
+            except RuntimeError as error:
+                if self._is_empty_audio_error(error):
+                    skipped_empty += 1
+                    continue
+                raise
             
             # Adjust timestamps based on segment index
             offset = i * segment_time
@@ -72,11 +86,14 @@ class TranscriptionService:
                 seg["end"] += offset
                 full_segments.append(seg)
                 
-            full_transcript.append(result["text"])
+            text = result.get("text", "").strip()
+            if text:
+                full_transcript.append(text)
             
         return {
             "text": " ".join(full_transcript),
-            "segments": full_segments
+            "segments": full_segments,
+            "skipped_empty_chunks": skipped_empty,
         }
 
     def _transcribe_cloud_file(self, file):
