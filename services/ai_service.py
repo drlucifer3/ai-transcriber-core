@@ -1,6 +1,5 @@
-import os
 from openai import OpenAI
-import google.generativeai as genai
+from google import genai
 
 class AIService:
     def __init__(self, openai_api_key, google_api_key):
@@ -9,12 +8,10 @@ class AIService:
         else:
             self.openai_client = None
 
-        if google_api_key:
-            genai.configure(api_key=google_api_key)
-        
+        self.gemini_client = genai.Client(api_key=google_api_key) if google_api_key else None
         self.google_api_key = google_api_key
 
-    def generate_response(self, text, prompt, model="gpt-4o"):
+    def generate_response(self, text, prompt, model="gpt-5.4-mini"):
         """
         Generic response generator for OpenAI or Gemini.
         """
@@ -22,28 +19,28 @@ class AIService:
 
         try:
             if model.startswith("gemini"):
-                if not self.google_api_key:
+                if not self.gemini_client:
                     raise RuntimeError("GOOGLE_API_KEY no configurada.")
                 
-                gemini_model = genai.GenerativeModel(model)
-                response = gemini_model.generate_content(full_prompt)
+                response = self.gemini_client.models.generate_content(
+                    model=model,
+                    contents=full_prompt,
+                )
                 return response.text
             else:
                 if not self.openai_client:
                     raise RuntimeError("OPENAI_API_KEY no configurada.")
                 
-                response = self.openai_client.chat.completions.create(
+                response = self.openai_client.responses.create(
                     model=model,
-                    messages=[
-                        {"role": "system", "content": "Eres un tutor experto que ayuda a estudiantes a aprender de sus clases transcritas."},
-                        {"role": "user", "content": full_prompt}
-                    ]
+                    instructions="Eres un tutor experto que ayuda a estudiantes a aprender de sus clases transcritas.",
+                    input=full_prompt,
                 )
-                return response.choices[0].message.content
+                return response.output_text
         except Exception as e:
             raise RuntimeError(f"Error en AI Service con modelo {model}: {str(e)}") from e
 
-    def generate_student_guide(self, text, model="gpt-4o"):
+    def generate_student_guide(self, text, model="gpt-5.4-mini"):
         """
         Generates a structured study guide.
         """

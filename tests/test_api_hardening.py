@@ -23,8 +23,8 @@ class TestAPIHardening(unittest.TestCase):
             del sys.modules["main"]
 
         cls.main = importlib.import_module("main")
-        cls.main.ai_service.generate_response = lambda text, prompt, model="gpt-4o": "ok"
-        cls.main.ai_service.generate_student_guide = lambda text, model="gpt-4o": "guide"
+        cls.main.ai_service.generate_response = lambda text, prompt, model="gpt-5.4-mini": "ok"
+        cls.main.ai_service.generate_student_guide = lambda text, model="gpt-5.4-mini": "guide"
         cls.client = TestClient(cls.main.app, headers={"X-API-Token": "test-token"})
 
     def setUp(self):
@@ -63,6 +63,30 @@ class TestAPIHardening(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("job_id", response.json())
 
+    def test_upload_accepts_gemini_transcription_mode(self):
+        with mock.patch("builtins.open", mock.mock_open()):
+            response = self.client.post(
+                "/upload",
+                data={"transcription_mode": "gemini"},
+                files={"file": ("audio.mp3", b"fake-mp3", "audio/mpeg")},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        job_id = response.json()["job_id"]
+        self.assertEqual(self.main.jobs[job_id]["mode"], "gemini")
+
+    def test_upload_normalizes_legacy_cloud_mode_to_openai(self):
+        with mock.patch("builtins.open", mock.mock_open()):
+            response = self.client.post(
+                "/upload",
+                data={"transcription_mode": "cloud"},
+                files={"file": ("audio.mp3", b"fake-mp3", "audio/mpeg")},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        job_id = response.json()["job_id"]
+        self.assertEqual(self.main.jobs[job_id]["mode"], "openai")
+
     def test_chunk_upload_writes_final_file_without_reassembly_parts(self):
         init_response = self.client.post(
             "/upload/init",
@@ -78,14 +102,14 @@ class TestAPIHardening(unittest.TestCase):
         upload_id = init_response.json()["upload_id"]
 
         first = self.client.post(
-            f"/upload/chunk/{upload_id}",
-            data={"chunk_index": "1"},
-            files={"chunk": ("video.mp4.part1", b"efgh", "application/octet-stream")},
+            f"/upload/chunk/{upload_id}?chunk_index=1",
+            content=b"efgh",
+            headers={"Content-Type": "application/octet-stream", "X-API-Token": "test-token"},
         )
         second = self.client.post(
-            f"/upload/chunk/{upload_id}",
-            data={"chunk_index": "0"},
-            files={"chunk": ("video.mp4.part0", b"abcd", "application/octet-stream")},
+            f"/upload/chunk/{upload_id}?chunk_index=0",
+            content=b"abcd",
+            headers={"Content-Type": "application/octet-stream", "X-API-Token": "test-token"},
         )
         complete = self.client.post(f"/upload/complete/{upload_id}")
 
@@ -119,7 +143,7 @@ class TestAPIHardening(unittest.TestCase):
             json={
                 "text": "contenido",
                 "prompt": "resume",
-                "model": "gemini-1.5-flash",
+                "model": "gemini-3.5-flash",
             },
         )
         self.assertEqual(response.status_code, 200)
@@ -135,7 +159,7 @@ class TestAPIHardening(unittest.TestCase):
                 json={
                     "text": "contenido",
                     "prompt": "resume",
-                    "model": "gemini-1.5-flash",
+                    "model": "gemini-3.5-flash",
                 },
             )
             self.assertEqual(response.status_code, 502)
@@ -144,7 +168,7 @@ class TestAPIHardening(unittest.TestCase):
         body = {
             "text": "contenido",
             "prompt": "resume",
-            "model": "gemini-1.5-flash",
+            "model": "gemini-3.5-flash",
         }
         first = self.client.post("/analyze", json=body)
         second = self.client.post("/analyze", json=body)

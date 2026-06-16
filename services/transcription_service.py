@@ -3,11 +3,15 @@ import ffmpeg
 import whisper
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from openai import OpenAI
+from google import genai
 
 class TranscriptionService:
-    def __init__(self, api_key=None, ffmpeg_path=None):
+    def __init__(self, api_key=None, google_api_key=None, ffmpeg_path=None, cloud_model=None, gemini_model=None):
         self.client = OpenAI(api_key=api_key) if api_key else None
+        self.gemini_client = genai.Client(api_key=google_api_key) if google_api_key else None
         self.ffmpeg_path = ffmpeg_path or self._find_ffmpeg()
+        self.cloud_model = cloud_model or os.getenv("OPENAI_TRANSCRIPTION_MODEL", "gpt-4o-mini-transcribe")
+        self.gemini_model = gemini_model or os.getenv("GEMINI_TRANSCRIPTION_MODEL", "gemini-3.5-flash")
         self._local_models = {}
         
     def _find_ffmpeg(self):
@@ -99,7 +103,7 @@ class TranscriptionService:
     def _transcribe_cloud_file(self, file):
         with open(file, "rb") as f:
             transcript = self.client.audio.transcriptions.create(
-                model="whisper-1",
+                model=self.cloud_model,
                 file=f
             )
             return transcript.text
@@ -127,5 +131,51 @@ class TranscriptionService:
                 
         return {
             "text": " ".join(full_transcript),
+            "segments": []
+        }
+
+    def _transcribe_gemini_file(self, file):
+        if not self.gemini_client:
+            raise ValueError("Gemini client not initialized (API Key missing)")
+
+        uploaded_file = self.gemini_client.files.upload(file=file)
+        try:
+            response = self.gemini_client.models.generate_content(
+                model=self.gemini_model,
+                contents=[
+                    "Transcribe el audio completo en español. Devuelve solo la transcripción, sin resumen ni comentarios.",
+                    uploaded_file,
+                ],
+            )
+            return (response.text or "").strip()
+        finally:
+            try:
+                self.gemini_client.files.delete(name=uploaded_file.name)
+            except Exception:
+                pass
+
+    def transcribe_gemini(self, audio_files, progress_callback=None, max_workers=2):
+        if not self.gemini_client:
+            raise ValueError("Gemini client not initialized (API Key missing)")
+
+        total = len(audio_files)
+        full_transcript = [""] * total
+        completed = 0
+        workers = max(1, min(max_workers, total))
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_index = {
+                executor.submit(self._transcribe_gemini_file, file): i
+                for i, file in enumerate(audio_files)
+            }
+            for future in as_completed(future_to_index):
+                index = future_to_index[future]
+                full_transcript[index] = future.result()
+                completed += 1
+                if progress_callback:
+                    progress_callback(completed, total)
+
+        return {
+            "text": " ".join(part for part in full_transcript if part).strip(),
             "segments": []
         }

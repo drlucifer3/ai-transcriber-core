@@ -5,8 +5,8 @@ Sistema de transcripción y análisis de video con IA.
 ## 🚀 Características
 
 - ✅ Transcripción de videos MP4 a texto
-- ✅ Modo local (Whisper) o cloud (OpenAI API)
-- ✅ Generación de resúmenes con IA (GPT-3.5/GPT-4)
+- ✅ Modo local (Whisper), cloud OpenAI Transcribe o cloud Gemini Audio
+- ✅ Generación de resúmenes con IA (OpenAI GPT-5.x o Gemini 3.x)
 - ✅ Auto-eliminación de videos procesados
 - ✅ Interfaz web moderna con barra de progreso visual
 - ✅ Exportación de transcripciones y resúmenes
@@ -74,7 +74,7 @@ http://127.0.0.1:8002
 3. **Transcribir audio o video:**
    - Arrastra un archivo MP4, MP3, WAV, M4A, AAC, OGG, FLAC o WMA a la zona de carga
    - Selecciona modo de transcripción (Local/Cloud)
-   - Selecciona modelo para resumen (GPT-3.5/GPT-4)
+   - Selecciona modelo para resumen (OpenAI GPT-5.x o Gemini 3.x)
    - Opcionalmente marca "Eliminar video original al finalizar"
    - Clic en "INICIAR PROCESAMIENTO"
 
@@ -100,8 +100,8 @@ AI Transcriber Core/
 ## 🛠️ Tecnologías
 
 - **Backend:** FastAPI, Python
-- **Transcripción:** OpenAI Whisper (local/cloud)
-- **IA:** OpenAI GPT-3.5/GPT-4
+- **Transcripción:** Whisper local, OpenAI Transcribe o Gemini Audio
+- **IA:** OpenAI GPT-5.x y Gemini 3.x
 - **Frontend:** HTML, CSS, JavaScript
 - **Procesamiento:** FFmpeg
 
@@ -111,6 +111,8 @@ AI Transcriber Core/
 - Las transcripciones se guardan en la carpeta `uploads/`
 - Los archivos temporales se limpian automáticamente
 - El modo local usa el modelo Whisper "base"
+- El modo cloud usa `OPENAI_TRANSCRIPTION_MODEL` (`gpt-4o-mini-transcribe` por defecto)
+- El modo Gemini usa `GEMINI_TRANSCRIPTION_MODEL` (`gemini-3.5-flash` por defecto)
 
 ## 🤝 Contribuciones
 

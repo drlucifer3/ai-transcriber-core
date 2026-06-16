@@ -18,6 +18,8 @@ ENV/
 uploads/*.mp4
 uploads/*.txt
 uploads/chunks_*
+uploads/chunk_uploads/
+uploads/*.uploading
 
 # Archivos temporales
 *.log

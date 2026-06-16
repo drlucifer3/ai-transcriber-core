@@ -41,11 +41,22 @@ APP_PORT = int(os.getenv("APP_PORT", "8002"))
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", "86400"))
 RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", "30"))
 RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
-ALLOWED_TRANSCRIPTION_MODES = {"local", "cloud"}
-ALLOWED_SUMMARY_MODELS = {"gpt-4o", "gpt-4o-mini", "gpt-3.5-turbo", "gemini-1.5-pro", "gemini-1.5-flash"}
+ALLOWED_TRANSCRIPTION_MODES = {"local", "openai", "gemini", "cloud"}
+ALLOWED_SUMMARY_MODELS = {
+    "gpt-5.5",
+    "gpt-5.4",
+    "gpt-5.4-mini",
+    "gpt-5.4-nano",
+    "gemini-3.5-flash",
+    "gemini-3.1-pro-preview",
+}
+DEFAULT_SUMMARY_MODEL = os.getenv("OPENAI_SUMMARY_MODEL", "gpt-5.4-mini")
+if DEFAULT_SUMMARY_MODEL not in ALLOWED_SUMMARY_MODELS:
+    DEFAULT_SUMMARY_MODEL = "gpt-5.4-mini"
 TRANSCRIPTION_SEGMENT_SECONDS = int(os.getenv("TRANSCRIPTION_SEGMENT_SECONDS", "300"))
 LOCAL_WHISPER_MODEL = os.getenv("LOCAL_WHISPER_MODEL", "base")
 CLOUD_TRANSCRIPTION_WORKERS = int(os.getenv("CLOUD_TRANSCRIPTION_WORKERS", "3"))
+GEMINI_TRANSCRIPTION_WORKERS = int(os.getenv("GEMINI_TRANSCRIPTION_WORKERS", "2"))
 NOTE_CAPTURE_SEGMENT_SECONDS = int(os.getenv("NOTE_CAPTURE_SEGMENT_SECONDS", "60"))
 ALLOWED_UPLOAD_EXTENSIONS = {
     ".mp4",
@@ -68,7 +79,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="AI Transcriber Core - Student Edition", lifespan=lifespan)
 
 # Initialize Services
-transcription_service = TranscriptionService(api_key=OPENAI_API_KEY)
+transcription_service = TranscriptionService(api_key=OPENAI_API_KEY, google_api_key=GOOGLE_API_KEY)
 ai_service = AIService(openai_api_key=OPENAI_API_KEY, google_api_key=GOOGLE_API_KEY)
 export_service = ExportService()
 
@@ -97,7 +108,7 @@ MAX_UPLOAD_CHUNKS = int(os.getenv("MAX_UPLOAD_CHUNKS", "1000"))
 class SummaryRequest(BaseModel):
     text: str
     prompt: str = ""
-    model: str = "gpt-4o"
+    model: str = DEFAULT_SUMMARY_MODEL
     job_id: str = None
 
 class ExportRequest(BaseModel):
@@ -286,7 +297,11 @@ def _validate_upload_metadata(filename: str, file_size: int, total_chunks: int, 
     if total_chunks <= 0 or total_chunks > MAX_UPLOAD_CHUNKS:
         raise HTTPException(status_code=400, detail="Cantidad de chunks inválida")
 
+def _normalize_transcription_mode(transcription_mode: str) -> str:
+    return "openai" if transcription_mode == "cloud" else transcription_mode
+
 def _register_uploaded_job(job_id: str, file_path: str, filename: str, transcription_mode: str):
+    transcription_mode = _normalize_transcription_mode(transcription_mode)
     jobs[job_id] = {
         'id': job_id,
         'status': 'uploaded',
@@ -461,6 +476,12 @@ def _transcribe_note_session(session_id: str):
                 segment_time=NOTE_CAPTURE_SEGMENT_SECONDS,
                 progress_callback=progress
             )
+        elif session["mode"] == "gemini":
+            result = transcription_service.transcribe_gemini(
+                audio_files,
+                progress_callback=progress,
+                max_workers=GEMINI_TRANSCRIPTION_WORKERS
+            )
         else:
             result = transcription_service.transcribe_cloud(
                 audio_files,
@@ -570,7 +591,7 @@ def start_note_capture(request: Request, req: NoteStartRequest):
         "stage": "recording",
         "start_time": time.time(),
         "device": device_name,
-        "mode": req.transcription_mode,
+        "mode": _normalize_transcription_mode(req.transcription_mode),
         "dir": note_dir,
         "ffmpeg_log": ffmpeg_log_path,
         "process": process,
@@ -734,11 +755,10 @@ def init_chunk_upload(request: Request, req: ChunkUploadInitRequest):
     }
 
 @app.post("/upload/chunk/{upload_id}")
-def upload_chunk(
+async def upload_chunk(
     request: Request,
     upload_id: str,
-    chunk_index: int = Form(...),
-    chunk: UploadFile = File(...)
+    chunk_index: int
 ):
     _cleanup_expired_jobs()
     _enforce_api_access(request)
@@ -773,34 +793,37 @@ def upload_chunk(
                     "received": len(session["received"]),
                     "total_chunks": total_chunks,
                 }
+            session.setdefault("in_progress", set()).add(chunk_index)
 
-            with open(assembly_path, "r+b") as buffer:
-                buffer.seek(offset)
-                while True:
-                    data = chunk.file.read(1024 * 1024)
-                    if not data:
-                        break
-                    bytes_written += len(data)
-                    if bytes_written > max_chunk_size:
-                        raise HTTPException(status_code=413, detail="Chunk demasiado grande")
-                    buffer.write(data)
+        with open(assembly_path, "r+b") as buffer:
+            buffer.seek(offset)
+            async for data in request.stream():
+                if not data:
+                    continue
+                bytes_written += len(data)
+                if bytes_written > max_chunk_size:
+                    raise HTTPException(status_code=413, detail="Chunk demasiado grande")
+                buffer.write(data)
 
-            if bytes_written != expected_size:
-                raise HTTPException(status_code=400, detail="Tamaño de chunk inválido")
+        if bytes_written != expected_size:
+            raise HTTPException(status_code=400, detail="Tamaño de chunk inválido")
 
-            with open(tmp_marker_path, "w", encoding="ascii") as marker:
-                marker.write(str(bytes_written))
-            os.replace(tmp_marker_path, marker_path)
+        with open(tmp_marker_path, "w", encoding="ascii") as marker:
+            marker.write(str(bytes_written))
+        os.replace(tmp_marker_path, marker_path)
+
+        with session["lock"]:
             session["received"].add(chunk_index)
+            session.setdefault("in_progress", set()).discard(chunk_index)
             session["start_time"] = time.time()
     except Exception as e:
+        with session["lock"]:
+            session.setdefault("in_progress", set()).discard(chunk_index)
         if os.path.exists(tmp_marker_path):
             os.remove(tmp_marker_path)
         if isinstance(e, HTTPException):
             raise e
         raise HTTPException(status_code=500, detail=f"Error guardando chunk: {e}")
-    finally:
-        chunk.file.close()
 
     return {
         "received": len(session["received"]),
@@ -913,6 +936,12 @@ def start_process(request: Request, job_id: str, background_tasks: BackgroundTas
                     model_name=LOCAL_WHISPER_MODEL,
                     segment_time=TRANSCRIPTION_SEGMENT_SECONDS,
                     progress_callback=progress
+                )
+            elif job['mode'] == "gemini":
+                result = transcription_service.transcribe_gemini(
+                    audio_files,
+                    progress_callback=progress,
+                    max_workers=GEMINI_TRANSCRIPTION_WORKERS
                 )
             else:
                 result = transcription_service.transcribe_cloud(

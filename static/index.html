@@ -42,7 +42,8 @@
                     <select id="transcriptionMode"
                         style="width: 100%; padding: 10px; background: rgba(0,0,0,0.3); border: 1px solid #333; color: var(--text-primary); border-radius: 8px;">
                         <option value="local">LOCAL (Whisper Base)</option>
-                        <option value="cloud">CLOUD (OpenAI Whisper API)</option>
+                        <option value="openai">CLOUD (OpenAI Transcribe)</option>
+                        <option value="gemini">CLOUD (Gemini Audio)</option>
                     </select>
                 </div>
                 <div style="flex: 1;">
@@ -51,10 +52,12 @@
                         RESUMEN</label>
                     <select id="summaryModel"
                         style="width: 100%; padding: 10px; background: rgba(0,0,0,0.3); border: 1px solid #333; color: var(--text-primary); border-radius: 8px;">
-                        <option value="gpt-3.5-turbo">GPT-3.5 Turbo</option>
-                        <option value="gpt-4o">GPT-4o</option>
-                        <option value="gemini-1.5-pro">Gemini 1.5 Pro</option>
-                        <option value="gemini-1.5-flash">Gemini 1.5 Flash</option>
+                        <option value="gpt-5.4-mini">OpenAI GPT-5.4 Mini</option>
+                        <option value="gpt-5.4">OpenAI GPT-5.4</option>
+                        <option value="gpt-5.5">OpenAI GPT-5.5</option>
+                        <option value="gpt-5.4-nano">OpenAI GPT-5.4 Nano</option>
+                        <option value="gemini-3.5-flash">Gemini 3.5 Flash</option>
+                        <option value="gemini-3.1-pro-preview">Gemini 3.1 Pro Preview</option>
                     </select>
                 </div>
             </div>
@@ -193,6 +196,7 @@
         const allowedExtensions = ['mp4', 'mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'wma', 'webm'];
         const supportedFormatsLabel = 'MP4, MP3, WAV, M4A, AAC, OGG, FLAC, WMA o WEBM';
         const CHUNK_SIZE = 16 * 1024 * 1024;
+        const DIRECT_UPLOAD_MAX_BYTES = 512 * 1024 * 1024;
         const MAX_PARALLEL_UPLOADS = 4;
         const MAX_CHUNK_RETRIES = 10;
         const CHUNK_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
@@ -389,6 +393,11 @@
             updateUploadProgress(chunkProgress, file.size, totalChunks, "PREPARANDO");
 
             try {
+                if (file.size <= DIRECT_UPLOAD_MAX_BYTES) {
+                    await uploadFileDirect(file, options);
+                    return;
+                }
+
                 const initResponse = await fetch('/upload/init', {
                     method: 'POST',
                     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -454,6 +463,61 @@
                 alert("Error al subir archivo: " + error.message);
                 resetUploadUI();
             }
+        }
+
+        function uploadFileDirect(file, options = {}) {
+            return new Promise((resolve, reject) => {
+                updateUploadProgress([0], file.size, 1, "SUBIDA DIRECTA");
+
+                const formData = new FormData();
+                formData.append('transcription_mode', transcriptionModeSelect.value);
+                formData.append('file', file, file.name);
+
+                const xhr = new XMLHttpRequest();
+                xhr.open('POST', '/upload', true);
+                xhr.timeout = CHUNK_REQUEST_TIMEOUT_MS;
+
+                const token = localStorage.getItem('apiToken');
+                if (token) {
+                    xhr.setRequestHeader('X-API-Token', token);
+                }
+
+                xhr.upload.onprogress = (event) => {
+                    if (event.lengthComputable) {
+                        updateUploadProgress([event.loaded], file.size, 1, "SUBIDA DIRECTA");
+                    }
+                };
+
+                xhr.onload = function () {
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        const data = JSON.parse(xhr.responseText);
+                        currentJobId = data.job_id;
+                        document.getElementById('uploadPercent').innerText = "100% - LISTO";
+                        document.getElementById('uploadPercent').style.color = "var(--success)";
+                        document.getElementById('uploadBar').style.background = "var(--success)";
+                        document.getElementById('uploadBar').style.boxShadow = "0 0 20px var(--success)";
+                        if (options.autoStart) {
+                            document.getElementById('btnStartProcess').classList.add('hidden');
+                            resetNoteControls();
+                            startProcessing();
+                        } else {
+                            document.getElementById('btnStartProcess').classList.remove('hidden');
+                        }
+                        resolve();
+                    } else {
+                        let message = 'No se pudo subir el archivo';
+                        try {
+                            const data = JSON.parse(xhr.responseText);
+                            message = data.detail || message;
+                        } catch (_) {}
+                        reject(new Error(message));
+                    }
+                };
+
+                xhr.onerror = () => reject(new Error('Error de conexión al subir archivo'));
+                xhr.ontimeout = () => reject(new Error('Tiempo de espera agotado al subir archivo'));
+                xhr.send(formData);
+            });
         }
 
         function updateUploadProgress(chunkProgress, totalBytes, totalChunks, label = "") {
@@ -522,13 +586,10 @@
                 const start = chunkIndex * CHUNK_SIZE;
                 const end = Math.min(start + CHUNK_SIZE, file.size);
                 const blob = file.slice(start, end);
-                const formData = new FormData();
-                formData.append('chunk_index', chunkIndex);
-                formData.append('chunk', blob, `${file.name}.part${chunkIndex}`);
-
                 const xhr = new XMLHttpRequest();
-                xhr.open('POST', `/upload/chunk/${uploadId}`, true);
+                xhr.open('POST', `/upload/chunk/${uploadId}?chunk_index=${chunkIndex}`, true);
                 xhr.timeout = CHUNK_REQUEST_TIMEOUT_MS;
+                xhr.setRequestHeader('Content-Type', 'application/octet-stream');
 
                 const token = localStorage.getItem('apiToken');
                 if (token) {
@@ -565,7 +626,7 @@
                     reject(new Error('Tiempo de espera agotado al subir chunk'));
                 };
 
-                xhr.send(formData);
+                xhr.send(blob);
             });
         }
 

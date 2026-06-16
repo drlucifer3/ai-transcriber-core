@@ -22,9 +22,10 @@ if not exist %PYTHON_EXE% (
 )
 
 :: Iniciar el servidor en segundo plano y redirigir salida a un log
-:: Se usa "python -m uvicorn" para asegurar que use el uvicorn del entorno
+:: Se usa "python -m uvicorn" para asegurar que use el uvicorn del entorno.
+:: No usamos --reload porque vigila uploads/ y ralentiza mucho los MP4 grandes.
 echo Iniciando Uvicorn en puerto 8002...
-start /B "" %PYTHON_EXE% -m uvicorn main:app --reload --port 8002 > server_log.txt 2>&1
+start /B "" %PYTHON_EXE% -m uvicorn main:app --host 127.0.0.1 --port 8002 > server_log.txt 2>&1
 
 :: Esperar 5 segundos para asegurar que el servidor arranque
 timeout /t 5 /nobreak >nul

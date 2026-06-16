@@ -17,17 +17,16 @@ print(f"Google Key exist: {bool(google_key)}")
 
 ai = AIService(openai_api_key=openai_key, google_api_key=google_key)
 
-print("\nTesting GPT-4o...")
+print("\nTesting OpenAI GPT-5.4 Mini...")
 try:
-    res = ai.generate_response("Hola, esto es una prueba.", "Di 'GPT-4o funcionando'", model="gpt-4o")
+    res = ai.generate_response("Hola, esto es una prueba.", "Di 'OpenAI funcionando'", model="gpt-5.4-mini")
     print(f"Response: {res}")
 except Exception as e:
-    print(f"Error GPT-4o: {e}")
+    print(f"Error OpenAI: {e}")
 
 print("\nTesting Gemini...")
 try:
-    # Use gemini-1.5-flash as a known good model name
-    res = ai.generate_response("Hola, esto es una prueba.", "Di 'Gemini funcionando'", model="gemini-1.5-flash")
+    res = ai.generate_response("Hola, esto es una prueba.", "Di 'Gemini funcionando'", model="gemini-3.5-flash")
     print(f"Response: {res}")
 except Exception as e:
     print(f"Error Gemini: {e}")

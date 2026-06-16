@@ -12,16 +12,63 @@ class _FakeTranscript:
 
 
 class _FakeTranscriptions:
+    def __init__(self):
+        self.models = []
+
     def create(self, model, file):
+        self.models.append(model)
         return _FakeTranscript(os.path.basename(file.name))
 
 
 class _FakeAudio:
-    transcriptions = _FakeTranscriptions()
+    def __init__(self):
+        self.transcriptions = _FakeTranscriptions()
 
 
 class _FakeClient:
-    audio = _FakeAudio()
+    def __init__(self):
+        self.audio = _FakeAudio()
+
+
+class _FakeGeminiFile:
+    def __init__(self, name, source):
+        self.name = name
+        self.source = source
+
+
+class _FakeGeminiResponse:
+    def __init__(self, text):
+        self.text = text
+
+
+class _FakeGeminiFiles:
+    def __init__(self):
+        self.uploaded = []
+        self.deleted = []
+
+    def upload(self, file):
+        uploaded = _FakeGeminiFile(f"files/{os.path.basename(file)}", file)
+        self.uploaded.append(uploaded)
+        return uploaded
+
+    def delete(self, name):
+        self.deleted.append(name)
+
+
+class _FakeGeminiModels:
+    def __init__(self):
+        self.models = []
+
+    def generate_content(self, model, contents):
+        self.models.append(model)
+        uploaded_file = contents[1]
+        return _FakeGeminiResponse(os.path.basename(uploaded_file.source))
+
+
+class _FakeGeminiClient:
+    def __init__(self):
+        self.files = _FakeGeminiFiles()
+        self.models = _FakeGeminiModels()
 
 
 class TestTranscriptionService(unittest.TestCase):
@@ -55,6 +102,67 @@ class TestTranscriptionService(unittest.TestCase):
             result = service.transcribe_cloud(files, max_workers=2)
 
         self.assertEqual(result["text"], "chunk_000.mp3 chunk_001.mp3 chunk_002.mp3")
+        self.assertEqual(
+            service.client.audio.transcriptions.models,
+            ["gpt-4o-mini-transcribe", "gpt-4o-mini-transcribe", "gpt-4o-mini-transcribe"],
+        )
+
+    def test_cloud_transcription_uses_configured_openai_model(self):
+        service = TranscriptionService(
+            api_key=None,
+            ffmpeg_path="ffmpeg",
+            cloud_model="gpt-4o-transcribe",
+        )
+        service.client = _FakeClient()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio_path = os.path.join(temp_dir, "chunk_000.mp3")
+            with open(audio_path, "wb") as audio_file:
+                audio_file.write(b"audio")
+            service.transcribe_cloud([audio_path])
+
+        self.assertEqual(service.client.audio.transcriptions.models, ["gpt-4o-transcribe"])
+
+    def test_gemini_transcription_keeps_original_chunk_order_and_deletes_uploads(self):
+        service = TranscriptionService(api_key=None, google_api_key=None, ffmpeg_path="ffmpeg")
+        service.gemini_client = _FakeGeminiClient()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            files = []
+            for name in ["chunk_000.mp3", "chunk_001.mp3", "chunk_002.mp3"]:
+                path = os.path.join(temp_dir, name)
+                with open(path, "wb") as audio_file:
+                    audio_file.write(b"audio")
+                files.append(path)
+
+            result = service.transcribe_gemini(files, max_workers=2)
+
+        self.assertEqual(result["text"], "chunk_000.mp3 chunk_001.mp3 chunk_002.mp3")
+        self.assertEqual(
+            service.gemini_client.models.models,
+            ["gemini-3.5-flash", "gemini-3.5-flash", "gemini-3.5-flash"],
+        )
+        self.assertEqual(
+            sorted(service.gemini_client.files.deleted),
+            ["files/chunk_000.mp3", "files/chunk_001.mp3", "files/chunk_002.mp3"],
+        )
+
+    def test_gemini_transcription_uses_configured_model(self):
+        service = TranscriptionService(
+            api_key=None,
+            google_api_key=None,
+            ffmpeg_path="ffmpeg",
+            gemini_model="gemini-3.1-flash-lite",
+        )
+        service.gemini_client = _FakeGeminiClient()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio_path = os.path.join(temp_dir, "chunk_000.mp3")
+            with open(audio_path, "wb") as audio_file:
+                audio_file.write(b"audio")
+            service.transcribe_gemini([audio_path])
+
+        self.assertEqual(service.gemini_client.models.models, ["gemini-3.1-flash-lite"])
 
     def test_local_transcription_skips_empty_audio_tensor_chunks(self):
         service = TranscriptionService(api_key=None, ffmpeg_path="ffmpeg")
