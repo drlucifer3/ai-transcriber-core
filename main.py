@@ -17,6 +17,11 @@ from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse
 from dotenv import load_dotenv
+import truststore
+
+# Los SDK cloud usan OpenSSL por defecto. En Windows eso puede ignorar
+# certificados corporativos que el sistema operativo si reconoce.
+truststore.inject_into_ssl()
 
 # Import our new services
 from services.transcription_service import TranscriptionService
@@ -54,9 +59,15 @@ DEFAULT_SUMMARY_MODEL = os.getenv("OPENAI_SUMMARY_MODEL", "gpt-5.4-mini")
 if DEFAULT_SUMMARY_MODEL not in ALLOWED_SUMMARY_MODELS:
     DEFAULT_SUMMARY_MODEL = "gpt-5.4-mini"
 TRANSCRIPTION_SEGMENT_SECONDS = int(os.getenv("TRANSCRIPTION_SEGMENT_SECONDS", "300"))
-LOCAL_WHISPER_MODEL = os.getenv("LOCAL_WHISPER_MODEL", "base")
+GEMINI_TRANSCRIPTION_SEGMENT_SECONDS = int(os.getenv("GEMINI_TRANSCRIPTION_SEGMENT_SECONDS", "3600"))
+LOCAL_WHISPER_MODEL = os.getenv("LOCAL_WHISPER_MODEL", "small")
+LOCAL_WHISPER_LANGUAGE = os.getenv("LOCAL_WHISPER_LANGUAGE", "es")
+LOCAL_WHISPER_INITIAL_PROMPT = os.getenv(
+    "LOCAL_WHISPER_INITIAL_PROMPT",
+    "Clase universitaria en español sobre competencias digitales, Excel, Power BI, Power Query, Power Pivot, DAX, tablas de hechos, tablas de dimensiones, Google Drive, OneDrive, Microsoft y UCV.",
+)
 CLOUD_TRANSCRIPTION_WORKERS = int(os.getenv("CLOUD_TRANSCRIPTION_WORKERS", "3"))
-GEMINI_TRANSCRIPTION_WORKERS = int(os.getenv("GEMINI_TRANSCRIPTION_WORKERS", "2"))
+GEMINI_TRANSCRIPTION_WORKERS = int(os.getenv("GEMINI_TRANSCRIPTION_WORKERS", "1"))
 NOTE_CAPTURE_SEGMENT_SECONDS = int(os.getenv("NOTE_CAPTURE_SEGMENT_SECONDS", "60"))
 ALLOWED_UPLOAD_EXTENSIONS = {
     ".mp4",
@@ -74,6 +85,7 @@ ALLOWED_UPLOAD_EXTENSIONS = {
 async def lifespan(app: FastAPI):
     _cleanup_orphan_upload_parts()
     _cleanup_orphan_note_parts()
+    _cleanup_orphan_transcription_chunks()
     yield
 
 app = FastAPI(title="AI Transcriber Core - Student Edition", lifespan=lifespan)
@@ -241,6 +253,15 @@ def _cleanup_orphan_upload_parts():
                 os.remove(path)
             except Exception:
                 pass
+
+def _cleanup_orphan_transcription_chunks():
+    """Remove chunk directories left by an interrupted previous server run."""
+    if not os.path.exists("uploads"):
+        return
+    for name in os.listdir("uploads"):
+        path = os.path.join("uploads", name)
+        if name.startswith("chunks_") and os.path.isdir(path):
+            _remove_dir_best_effort(path)
 
 def _cleanup_orphan_note_parts():
     if not os.path.exists(NOTES_DIR):
@@ -474,7 +495,9 @@ def _transcribe_note_session(session_id: str):
                 audio_files,
                 model_name=LOCAL_WHISPER_MODEL,
                 segment_time=NOTE_CAPTURE_SEGMENT_SECONDS,
-                progress_callback=progress
+                progress_callback=progress,
+                language=LOCAL_WHISPER_LANGUAGE,
+                initial_prompt=LOCAL_WHISPER_INITIAL_PROMPT,
             )
         elif session["mode"] == "gemini":
             result = transcription_service.transcribe_gemini(
@@ -500,6 +523,7 @@ def _transcribe_note_session(session_id: str):
         session["status"] = "failed"
         session["stage"] = "failed"
         session["error"] = str(e)
+        _remove_dir_best_effort(session.get("dir"))
 
 @app.get("/")
 async def read_root():
@@ -914,10 +938,15 @@ def start_process(request: Request, job_id: str, background_tasks: BackgroundTas
             chunk_pattern = os.path.join(chunks_dir, "chunk_%03d.mp3")
             job['stage'] = 'extracting_audio'
             extraction_started_at = time.perf_counter()
+            segment_seconds = (
+                GEMINI_TRANSCRIPTION_SEGMENT_SECONDS
+                if job['mode'] == "gemini"
+                else TRANSCRIPTION_SEGMENT_SECONDS
+            )
             transcription_service.extract_audio(
                 job['file'],
                 chunk_pattern,
-                segment_time=TRANSCRIPTION_SEGMENT_SECONDS
+                segment_time=segment_seconds
             )
             _record_timing(job, "audio_extraction_seconds", extraction_started_at)
             
@@ -935,7 +964,9 @@ def start_process(request: Request, job_id: str, background_tasks: BackgroundTas
                     audio_files,
                     model_name=LOCAL_WHISPER_MODEL,
                     segment_time=TRANSCRIPTION_SEGMENT_SECONDS,
-                    progress_callback=progress
+                    progress_callback=progress,
+                    language=LOCAL_WHISPER_LANGUAGE,
+                    initial_prompt=LOCAL_WHISPER_INITIAL_PROMPT,
                 )
             elif job['mode'] == "gemini":
                 result = transcription_service.transcribe_gemini(

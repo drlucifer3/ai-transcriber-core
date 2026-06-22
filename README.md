@@ -51,6 +51,9 @@ RATE_LIMIT_REQUESTS=30
 RATE_LIMIT_WINDOW_SECONDS=60
 UPLOAD_CHUNK_MB=16
 MAX_UPLOAD_CHUNKS=1000
+GEMINI_TRANSCRIPTION_SEGMENT_SECONDS=3600
+LOCAL_WHISPER_MODEL=small
+LOCAL_WHISPER_LANGUAGE=es
 ```
 Si defines `APP_API_TOKEN`, el frontend debe enviarlo en header `X-API-Token`.
 Puedes guardarlo en el navegador con `localStorage.setItem('apiToken', 'tu-token')`.
@@ -107,10 +110,11 @@ AI Transcriber Core/
 
 ## 📝 Notas
 
-- Los videos se procesan en chunks de 10 minutos
+- Los videos se procesan en chunks de 5 minutos para local/OpenAI y de 60 minutos para Gemini, reduciendo el consumo de solicitudes.
 - Las transcripciones se guardan en la carpeta `uploads/`
 - Los archivos temporales se limpian automáticamente
-- El modo local usa el modelo Whisper "base"
+- El modo local usa Whisper `small`, idioma español y un glosario técnico inicial para mejorar nombres y conceptos del curso.
+- En equipos NVIDIA, instala PyTorch CUDA para acelerar Whisper: `.venv\\Scripts\\python.exe -m pip install --upgrade --force-reinstall torch==2.10.0+cu128 --index-url https://download.pytorch.org/whl/cu128`.
 - El modo cloud usa `OPENAI_TRANSCRIPTION_MODEL` (`gpt-4o-mini-transcribe` por defecto)
 - El modo Gemini usa `GEMINI_TRANSCRIPTION_MODEL` (`gemini-3.5-flash` por defecto)
 

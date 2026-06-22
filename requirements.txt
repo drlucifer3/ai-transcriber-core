@@ -6,3 +6,4 @@ google-genai
 openai-whisper
 ffmpeg-python
 python-dotenv
+truststore

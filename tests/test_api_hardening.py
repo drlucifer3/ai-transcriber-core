@@ -261,6 +261,33 @@ class TestAPIHardening(unittest.TestCase):
         if os.path.exists(chunks_dir):
             shutil.rmtree(chunks_dir, ignore_errors=True)
 
+    def test_gemini_process_uses_long_segments_to_reduce_api_requests(self):
+        job_id = "gemini-long-segments"
+        self.main.jobs[job_id] = {
+            "id": job_id, "status": "uploaded", "stage": "ready",
+            "start_time": time.time(), "file": "uploads/nonexistent.mp4",
+            "filename": "video.mp4", "mode": "gemini", "result": None,
+            "analysis": None, "error": None, "timings": {},
+        }
+        chunks_dir = os.path.join("uploads", f"chunks_{job_id}")
+
+        def fake_extract_audio(_source, output_pattern, segment_time=300):
+            self.assertEqual(segment_time, self.main.GEMINI_TRANSCRIPTION_SEGMENT_SECONDS)
+            os.makedirs(chunks_dir, exist_ok=True)
+            with open(output_pattern.replace("%03d", "000"), "wb") as audio_file:
+                audio_file.write(b"audio")
+
+        with mock.patch.object(self.main.transcription_service, "extract_audio", side_effect=fake_extract_audio), \
+                mock.patch.object(
+                    self.main.transcription_service,
+                    "transcribe_gemini",
+                    return_value={"text": "texto", "segments": []},
+                ):
+            response = self.client.post(f"/start_process/{job_id}", data={"auto_delete": "false"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.main.jobs[job_id]["status"], "completed")
+
     def test_notes_device_parser_reads_dshow_audio_names(self):
         output = '''
         [dshow @ 000] "Stereo Mix (Realtek Audio)" (audio)

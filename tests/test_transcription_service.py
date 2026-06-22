@@ -164,6 +164,21 @@ class TestTranscriptionService(unittest.TestCase):
 
         self.assertEqual(service.gemini_client.models.models, ["gemini-3.1-flash-lite"])
 
+    def test_gemini_retries_transient_internal_errors(self):
+        service = TranscriptionService(api_key=None, google_api_key=None, ffmpeg_path="ffmpeg")
+        service.gemini_client = _FakeGeminiClient()
+        uploaded_file = _FakeGeminiFile("files/chunk.mp3", "chunk.mp3")
+        service.gemini_client.models.generate_content = mock.Mock(
+            side_effect=[RuntimeError("500 INTERNAL"), _FakeGeminiResponse("texto")]
+        )
+
+        with mock.patch("services.transcription_service.time.sleep") as sleep:
+            response = service._generate_gemini_transcript(uploaded_file)
+
+        self.assertEqual(response.text, "texto")
+        self.assertEqual(service.gemini_client.models.generate_content.call_count, 2)
+        sleep.assert_called_once_with(2)
+
     def test_local_transcription_skips_empty_audio_tensor_chunks(self):
         service = TranscriptionService(api_key=None, ffmpeg_path="ffmpeg")
         fake_model = mock.Mock()
@@ -182,9 +197,20 @@ class TestTranscriptionService(unittest.TestCase):
                 segment_time=300,
             )
 
-        self.assertEqual(result["text"], "primera parte ultima parte")
+        self.assertEqual(result["text"], "primera parte\n\nultima parte")
         self.assertEqual(result["skipped_empty_chunks"], 1)
         self.assertEqual(result["segments"][1]["start"], 600)
+        first_call = fake_model.transcribe.call_args_list[0]
+        self.assertEqual(first_call.kwargs["language"], "es")
+        self.assertEqual(first_call.kwargs["task"], "transcribe")
+        self.assertTrue(first_call.kwargs["word_timestamps"])
+
+    def test_local_transcription_limits_obvious_repetition_loops(self):
+        cleaned = TranscriptionService._clean_local_transcript(
+            "y y y y y y continuamos. La pausa termina. La pausa termina. La pausa termina."
+        )
+
+        self.assertEqual(cleaned, "y y continuamos. La pausa termina.")
 
 
 if __name__ == "__main__":
