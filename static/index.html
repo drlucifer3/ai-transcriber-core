@@ -30,7 +30,7 @@
                 </div>
                 <h3>ARRASTRAR ARCHIVO MP4 AQUÍ</h3>
                 <p>o haga clic para seleccionar</p>
-                <input type="file" id="fileInput" accept=".mp4" style="display: none;">
+                <input type="file" id="fileInput" accept=".mp4,.mp3,.wav,.m4a,.aac,.ogg,.flac,.wma,.webm,audio/*,video/mp4,video/webm" style="display: none;">
             </div>
 
             <!-- Options -->
@@ -41,8 +41,9 @@
                         TRANSCRIPCIÓN</label>
                     <select id="transcriptionMode"
                         style="width: 100%; padding: 10px; background: rgba(0,0,0,0.3); border: 1px solid #333; color: var(--text-primary); border-radius: 8px;">
-                        <option value="local">LOCAL (Whisper Base)</option>
-                        <option value="cloud">CLOUD (OpenAI Whisper API)</option>
+                        <option value="local">LOCAL (Whisper Small, español)</option>
+                        <option value="openai">CLOUD (OpenAI Transcribe)</option>
+                        <option value="gemini">CLOUD (Gemini Audio)</option>
                     </select>
                 </div>
                 <div style="flex: 1;">
@@ -51,8 +52,12 @@
                         RESUMEN</label>
                     <select id="summaryModel"
                         style="width: 100%; padding: 10px; background: rgba(0,0,0,0.3); border: 1px solid #333; color: var(--text-primary); border-radius: 8px;">
-                        <option value="gpt-3.5-turbo">GPT-3.5 Turbo</option>
-                        <option value="gpt-4o">GPT-4o</option>
+                        <option value="gpt-5.4-mini">OpenAI GPT-5.4 Mini</option>
+                        <option value="gpt-5.4">OpenAI GPT-5.4</option>
+                        <option value="gpt-5.5">OpenAI GPT-5.5</option>
+                        <option value="gpt-5.4-nano">OpenAI GPT-5.4 Nano</option>
+                        <option value="gemini-3.5-flash">Gemini 3.5 Flash</option>
+                        <option value="gemini-3.1-pro-preview">Gemini 3.1 Pro Preview</option>
                     </select>
                 </div>
             </div>
@@ -63,6 +68,26 @@
                 <label for="autoDelete" style="color: var(--text-secondary); font-size: 0.9rem; cursor: pointer;">
                     Eliminar video original al finalizar
                 </label>
+            </div>
+
+            <div style="margin-top: 22px; padding-top: 20px; border-top: 1px solid rgba(255,255,255,0.08);">
+                <label
+                    style="display: block; margin-bottom: 5px; color: var(--text-secondary); font-size: 0.8rem;">CAPTURA
+                    PARA TOMAR NOTAS</label>
+                <div style="display: flex; gap: 10px; margin-top: 10px;">
+                    <button id="btnStartNotes" onclick="startNoteCapture()" type="button"
+                        style="background: linear-gradient(45deg, var(--accent-purple), #00a8ff); color: white; flex: 1;">
+                        TOMAR NOTAS
+                    </button>
+                    <button id="btnStopNotes" onclick="stopNoteCapture()" type="button" class="hidden"
+                        style="background: linear-gradient(45deg, var(--error), #ff8a00); color: white; flex: 1;">
+                        DETENER Y TRANSCRIBIR
+                    </button>
+                </div>
+                <div id="noteStatus"
+                    style="margin-top: 10px; color: var(--text-secondary); font-family: 'JetBrains Mono'; font-size: 0.85rem;">
+                    Captura una pestaña, ventana o pantalla desde Chrome. Activa compartir audio cuando aparezca el permiso.
+                </div>
             </div>
 
             <!-- Upload Progress -->
@@ -87,7 +112,7 @@
                 ▶ INICIAR PROCESAMIENTO
             </button>
 
-            <button id="processButton" style="margin-top: 20px;" disabled class="hidden">INICIAR PROCESO</button>
+            <button id="processButton" style="margin-top: 20px;" onclick="startProcessing()" class="hidden">INICIAR PROCESO</button>
         </div>
 
         <!-- Processing Section -->
@@ -164,14 +189,151 @@
         const timerDisplay = document.getElementById('timerDisplay');
         const statusMessage = document.getElementById('statusMessage');
         const transcriptionModeSelect = document.getElementById('transcriptionMode');
+        const noteStatus = document.getElementById('noteStatus');
+        const btnStartNotes = document.getElementById('btnStartNotes');
+        const btnStopNotes = document.getElementById('btnStopNotes');
 
+        const allowedExtensions = ['mp4', 'mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'wma', 'webm'];
+        const supportedFormatsLabel = 'MP4, MP3, WAV, M4A, AAC, OGG, FLAC, WMA o WEBM';
+        const CHUNK_SIZE = 16 * 1024 * 1024;
+        const DIRECT_UPLOAD_MAX_BYTES = 512 * 1024 * 1024;
+        const MAX_PARALLEL_UPLOADS = 4;
+        const MAX_CHUNK_RETRIES = 10;
+        const CHUNK_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
         let selectedFile = null;
         let currentJobId = null;
         let timerInterval;
         let seconds = 0;
         let pollInterval;
+        let noteMediaRecorder = null;
+        let noteCaptureStream = null;
+        let noteRecordedChunks = [];
+
+        function getAuthHeaders(baseHeaders = {}) {
+            const token = localStorage.getItem('apiToken');
+            if (!token) return baseHeaders;
+            return { ...baseHeaders, 'X-API-Token': token };
+        }
+
+        async function startNoteCapture() {
+            if (!navigator.mediaDevices?.getDisplayMedia || !window.MediaRecorder) {
+                alert('Tu navegador no soporta captura de pestaña/ventana con audio.');
+                return;
+            }
+
+            btnStartNotes.disabled = true;
+            noteStatus.innerText = 'Elige una pestaña, ventana o pantalla y activa compartir audio...';
+
+            try {
+                noteCaptureStream = await navigator.mediaDevices.getDisplayMedia({
+                    video: true,
+                    audio: {
+                        echoCancellation: false,
+                        noiseSuppression: false,
+                        autoGainControl: false
+                    }
+                });
+
+                const audioTracks = noteCaptureStream.getAudioTracks();
+                if (!audioTracks.length) {
+                    stopNoteTracks();
+                    throw new Error('La fuente compartida no incluyó audio. Vuelve a iniciar y marca "Compartir audio".');
+                }
+
+                noteRecordedChunks = [];
+                const recorderStream = new MediaStream(audioTracks);
+                const mimeType = pickNoteMimeType();
+                noteMediaRecorder = new MediaRecorder(
+                    recorderStream,
+                    mimeType ? { mimeType } : undefined
+                );
+
+                noteMediaRecorder.ondataavailable = (event) => {
+                    if (event.data && event.data.size > 0) {
+                        noteRecordedChunks.push(event.data);
+                        noteStatus.innerText = `Grabando audio compartido... partes: ${noteRecordedChunks.length}`;
+                    }
+                };
+                noteMediaRecorder.onstop = processCapturedNotes;
+
+                noteCaptureStream.getVideoTracks().forEach((track) => {
+                    track.onended = () => {
+                        if (noteMediaRecorder && noteMediaRecorder.state === 'recording') {
+                            stopNoteCapture();
+                        }
+                    };
+                });
+
+                noteMediaRecorder.start(5000);
+                btnStartNotes.classList.add('hidden');
+                btnStopNotes.classList.remove('hidden');
+                noteStatus.innerText = 'Grabando audio compartido...';
+                startTimer();
+            } catch (error) {
+                alert('Error iniciando notas: ' + error.message);
+                resetNoteControls();
+            }
+        }
+
+        async function stopNoteCapture() {
+            if (!noteMediaRecorder || noteMediaRecorder.state !== 'recording') return;
+
+            btnStopNotes.disabled = true;
+            noteStatus.innerText = 'Preparando audio capturado...';
+            noteMediaRecorder.stop();
+            stopNoteTracks();
+        }
+
+        function pickNoteMimeType() {
+            const candidates = [
+                'audio/webm;codecs=opus',
+                'audio/webm',
+                'video/webm;codecs=opus',
+                'video/webm'
+            ];
+            return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || '';
+        }
+
+        function stopNoteTracks() {
+            if (!noteCaptureStream) return;
+            noteCaptureStream.getTracks().forEach((track) => track.stop());
+            noteCaptureStream = null;
+        }
+
+        async function processCapturedNotes() {
+            clearInterval(timerInterval);
+            if (!noteRecordedChunks.length) {
+                alert('No se capturó audio. Repite el proceso activando compartir audio.');
+                resetNoteControls();
+                return;
+            }
+
+            const blob = new Blob(noteRecordedChunks, { type: noteRecordedChunks[0].type || 'video/webm' });
+            if (!blob.size) {
+                alert('La grabación quedó vacía. Revisa que la fuente compartida tenga audio.');
+                resetNoteControls();
+                return;
+            }
+
+            const filename = `notas_${new Date().toISOString().replace(/[:.]/g, '-')}.webm`;
+            const file = new File([blob], filename, { type: blob.type || 'video/webm' });
+            noteStatus.innerText = 'Subiendo notas para transcribir...';
+            await uploadFile(file, { autoStart: true });
+        }
+
+        function resetNoteControls() {
+            btnStartNotes.disabled = false;
+            btnStopNotes.disabled = false;
+            btnStartNotes.classList.remove('hidden');
+            btnStopNotes.classList.add('hidden');
+            noteMediaRecorder = null;
+            noteRecordedChunks = [];
+            stopNoteTracks();
+            noteStatus.innerText = 'Captura una pestaña, ventana o pantalla desde Chrome. Activa compartir audio cuando aparezca el permiso.';
+        }
 
         // Drag & Drop functionality
+        dropZone.querySelector('h3').innerText = 'ARRASTRA AUDIO O VIDEO AQUI';
         dropZone.addEventListener('click', () => fileInput.click());
 
         fileInput.addEventListener('change', (e) => {
@@ -199,7 +361,14 @@
         });
 
         function handleFileSelection(file) {
-            if (file && file.type === 'video/mp4') {
+            const extension = (file?.name?.split('.').pop() || '').toLowerCase();
+
+            if (!file || !allowedExtensions.includes(extension)) {
+                alert(`Selecciona un archivo de audio o video compatible (${supportedFormatsLabel}).`);
+                return;
+            }
+
+            if (file && allowedExtensions.includes(extension)) {
                 selectedFile = file;
                 dropZone.querySelector('h3').innerText = selectedFile.name;
                 dropZone.querySelector('p').innerText = 'Listo para subir';
@@ -211,53 +380,254 @@
             }
         }
 
-        function uploadFile(file) {
+        async function uploadFile(file, options = {}) {
             // UI Updates
             document.getElementById('uploadProgress').classList.remove('hidden');
             processButton.classList.add('hidden'); // Hide start button during upload
             dropZone.style.pointerEvents = 'none';
             dropZone.style.opacity = '0.5';
 
-            const formData = new FormData();
-            formData.append('file', file);
-            formData.append('transcription_mode', transcriptionModeSelect.value);
-            formData.append('summary_model', document.getElementById('summaryModel').value);
+            const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+            const chunkProgress = new Array(totalChunks).fill(0);
+            const completedChunks = new Set();
+            updateUploadProgress(chunkProgress, file.size, totalChunks, "PREPARANDO");
 
-            const xhr = new XMLHttpRequest();
-            xhr.open('POST', '/upload', true);
-
-            xhr.upload.onprogress = (e) => {
-                if (e.lengthComputable) {
-                    const percentComplete = (e.loaded / e.total) * 100;
-                    document.getElementById('uploadBar').style.width = percentComplete + '%';
-                    document.getElementById('uploadPercent').innerText = Math.floor(percentComplete) + '%';
+            try {
+                if (file.size <= DIRECT_UPLOAD_MAX_BYTES) {
+                    await uploadFileDirect(file, options);
+                    return;
                 }
-            };
 
-            xhr.onload = function () {
-                if (xhr.status === 200) {
-                    const data = JSON.parse(xhr.responseText);
-                    currentJobId = data.job_id;
+                const initResponse = await fetch('/upload/init', {
+                    method: 'POST',
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({
+                        filename: file.name,
+                        file_size: file.size,
+                        total_chunks: totalChunks,
+                        chunk_size: CHUNK_SIZE,
+                        transcription_mode: transcriptionModeSelect.value
+                    })
+                });
 
-                    // Show Start Button instead of auto-switching
-                    document.getElementById('uploadPercent').innerText = "100% - LISTO";
-                    document.getElementById('uploadPercent').style.color = "var(--success)";
-                    document.getElementById('uploadBar').style.background = "var(--success)";
-                    document.getElementById('uploadBar').style.boxShadow = "0 0 20px var(--success)";
+                if (!initResponse.ok) {
+                    const err = await initResponse.json().catch(() => ({}));
+                    throw new Error(err.detail || 'No se pudo iniciar la subida');
+                }
 
-                    document.getElementById('btnStartProcess').classList.remove('hidden');
+                const { upload_id: uploadId } = await initResponse.json();
+                let nextChunk = 0;
+
+                async function worker() {
+                    while (nextChunk < totalChunks) {
+                        const chunkIndex = nextChunk;
+                        nextChunk += 1;
+                        if (completedChunks.has(chunkIndex)) continue;
+                        await uploadChunkWithRetries(uploadId, file, chunkIndex, totalChunks, chunkProgress, completedChunks);
+                    }
+                }
+
+                const workers = Array.from(
+                    { length: Math.min(MAX_PARALLEL_UPLOADS, totalChunks) },
+                    () => worker()
+                );
+                await Promise.all(workers);
+
+                updateUploadProgress(chunkProgress, file.size, totalChunks, "ENSAMBLANDO");
+                const completeResponse = await fetch(`/upload/complete/${uploadId}`, {
+                    method: 'POST',
+                    headers: getAuthHeaders()
+                });
+
+                if (!completeResponse.ok) {
+                    const err = await completeResponse.json().catch(() => ({}));
+                    throw new Error(err.detail || 'No se pudo completar la subida');
+                }
+
+                const data = await completeResponse.json();
+                currentJobId = data.job_id;
+
+                // Show Start Button instead of auto-switching
+                document.getElementById('uploadPercent').innerText = "100% - LISTO";
+                document.getElementById('uploadPercent').style.color = "var(--success)";
+                document.getElementById('uploadBar').style.background = "var(--success)";
+                document.getElementById('uploadBar').style.boxShadow = "0 0 20px var(--success)";
+                if (options.autoStart) {
+                    document.getElementById('btnStartProcess').classList.add('hidden');
+                    resetNoteControls();
+                    startProcessing();
                 } else {
-                    alert("Error al iniciar el procesamiento");
-                    resetUploadUI();
+                    document.getElementById('btnStartProcess').classList.remove('hidden');
                 }
-            };
-
-            xhr.onerror = function () {
-                alert("Error de conexión al subir archivo.");
+            } catch (error) {
+                alert("Error al subir archivo: " + error.message);
                 resetUploadUI();
-            };
+            }
+        }
 
-            xhr.send(formData);
+        function uploadFileDirect(file, options = {}) {
+            return new Promise((resolve, reject) => {
+                updateUploadProgress([0], file.size, 1, "SUBIDA DIRECTA");
+
+                const formData = new FormData();
+                formData.append('transcription_mode', transcriptionModeSelect.value);
+                formData.append('file', file, file.name);
+
+                const xhr = new XMLHttpRequest();
+                xhr.open('POST', '/upload', true);
+                xhr.timeout = CHUNK_REQUEST_TIMEOUT_MS;
+
+                const token = localStorage.getItem('apiToken');
+                if (token) {
+                    xhr.setRequestHeader('X-API-Token', token);
+                }
+
+                xhr.upload.onprogress = (event) => {
+                    if (event.lengthComputable) {
+                        updateUploadProgress([event.loaded], file.size, 1, "SUBIDA DIRECTA");
+                    }
+                };
+
+                xhr.onload = function () {
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        const data = JSON.parse(xhr.responseText);
+                        currentJobId = data.job_id;
+                        document.getElementById('uploadPercent').innerText = "100% - LISTO";
+                        document.getElementById('uploadPercent').style.color = "var(--success)";
+                        document.getElementById('uploadBar').style.background = "var(--success)";
+                        document.getElementById('uploadBar').style.boxShadow = "0 0 20px var(--success)";
+                        if (options.autoStart) {
+                            document.getElementById('btnStartProcess').classList.add('hidden');
+                            resetNoteControls();
+                            startProcessing();
+                        } else {
+                            document.getElementById('btnStartProcess').classList.remove('hidden');
+                        }
+                        resolve();
+                    } else {
+                        let message = 'No se pudo subir el archivo';
+                        try {
+                            const data = JSON.parse(xhr.responseText);
+                            message = data.detail || message;
+                        } catch (_) {}
+                        reject(new Error(message));
+                    }
+                };
+
+                xhr.onerror = () => reject(new Error('Error de conexión al subir archivo'));
+                xhr.ontimeout = () => reject(new Error('Tiempo de espera agotado al subir archivo'));
+                xhr.send(formData);
+            });
+        }
+
+        function updateUploadProgress(chunkProgress, totalBytes, totalChunks, label = "") {
+            const uploadedBytes = chunkProgress.reduce((sum, value) => sum + value, 0);
+            const percentComplete = Math.min(100, (uploadedBytes / totalBytes) * 100);
+            const uploadedChunks = chunkProgress.filter((value, index) => value >= Math.min(CHUNK_SIZE, totalBytes - (index * CHUNK_SIZE))).length;
+            const suffix = label ? ` - ${label}` : ` (${uploadedChunks}/${totalChunks})`;
+
+            document.getElementById('uploadBar').style.width = percentComplete + '%';
+            document.getElementById('uploadPercent').innerText = `${Math.floor(percentComplete)}%${suffix}`;
+        }
+
+        async function uploadChunkWithRetries(uploadId, file, chunkIndex, totalChunks, chunkProgress, completedChunks) {
+            let lastError;
+
+            for (let attempt = 1; attempt <= MAX_CHUNK_RETRIES; attempt++) {
+                try {
+                    chunkProgress[chunkIndex] = 0;
+                    updateUploadProgress(chunkProgress, file.size, totalChunks);
+                    await uploadSingleChunk(uploadId, file, chunkIndex, totalChunks, chunkProgress);
+                    completedChunks.add(chunkIndex);
+                    return;
+                } catch (error) {
+                    lastError = error;
+
+                    const serverReceived = await syncUploadStatus(uploadId, file, totalChunks, chunkProgress, completedChunks);
+                    if (serverReceived.has(chunkIndex)) {
+                        completedChunks.add(chunkIndex);
+                        return;
+                    }
+
+                    if (attempt < MAX_CHUNK_RETRIES) {
+                        updateUploadProgress(chunkProgress, file.size, totalChunks, `REINTENTO ${attempt}/${MAX_CHUNK_RETRIES}`);
+                        await new Promise((resolve) => setTimeout(resolve, Math.min(30000, 1000 * attempt)));
+                    }
+                }
+            }
+
+            throw lastError;
+        }
+
+        async function syncUploadStatus(uploadId, file, totalChunks, chunkProgress, completedChunks) {
+            try {
+                const response = await fetch(`/upload/status/${uploadId}`, {
+                    headers: getAuthHeaders()
+                });
+                if (!response.ok) return completedChunks;
+
+                const data = await response.json();
+                const received = new Set(data.received || []);
+                received.forEach((index) => {
+                    const start = index * CHUNK_SIZE;
+                    const end = Math.min(start + CHUNK_SIZE, file.size);
+                    chunkProgress[index] = end - start;
+                    completedChunks.add(index);
+                });
+                updateUploadProgress(chunkProgress, file.size, totalChunks);
+                return received;
+            } catch (_) {
+                return completedChunks;
+            }
+        }
+
+        function uploadSingleChunk(uploadId, file, chunkIndex, totalChunks, chunkProgress) {
+            return new Promise((resolve, reject) => {
+                const start = chunkIndex * CHUNK_SIZE;
+                const end = Math.min(start + CHUNK_SIZE, file.size);
+                const blob = file.slice(start, end);
+                const xhr = new XMLHttpRequest();
+                xhr.open('POST', `/upload/chunk/${uploadId}?chunk_index=${chunkIndex}`, true);
+                xhr.timeout = CHUNK_REQUEST_TIMEOUT_MS;
+                xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+                const token = localStorage.getItem('apiToken');
+                if (token) {
+                    xhr.setRequestHeader('X-API-Token', token);
+                }
+
+                xhr.upload.onprogress = (e) => {
+                    if (e.lengthComputable) {
+                        chunkProgress[chunkIndex] = e.loaded;
+                        updateUploadProgress(chunkProgress, file.size, totalChunks);
+                    }
+                };
+
+                xhr.onload = function () {
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        chunkProgress[chunkIndex] = blob.size;
+                        updateUploadProgress(chunkProgress, file.size, totalChunks);
+                        resolve();
+                    } else {
+                        let message = 'Error subiendo chunk';
+                        try {
+                            const data = JSON.parse(xhr.responseText);
+                            message = data.detail || message;
+                        } catch (_) {}
+                        reject(new Error(message));
+                    }
+                };
+
+                xhr.onerror = function () {
+                    reject(new Error('Error de conexión al subir chunk'));
+                };
+
+                xhr.ontimeout = function () {
+                    reject(new Error('Tiempo de espera agotado al subir chunk'));
+                };
+
+                xhr.send(blob);
+            });
         }
 
         function resetUploadUI() {
@@ -266,10 +636,15 @@
             dropZone.style.pointerEvents = 'auto';
             dropZone.style.opacity = '1';
             document.getElementById('uploadBar').style.width = '0%';
+            document.getElementById('uploadBar').style.background = 'linear-gradient(90deg, var(--accent-cyan), var(--accent-purple))';
+            document.getElementById('uploadBar').style.boxShadow = '0 0 15px rgba(0, 243, 255, 0.5)';
+            document.getElementById('uploadPercent').style.color = 'var(--text-primary)';
+            document.getElementById('uploadPercent').innerText = '0%';
             document.getElementById('btnStartProcess').classList.add('hidden');
             selectedFile = null;
             dropZone.querySelector('h3').innerText = 'ARRASTRAR ARCHIVO MP4 AQUÍ';
             dropZone.querySelector('p').innerText = 'o haga clic para seleccionar';
+            dropZone.querySelector('h3').innerText = 'ARRASTRA AUDIO O VIDEO AQUI';
         }
 
         function startProcessing() {
@@ -288,17 +663,27 @@
             // Call API to start
             fetch(`/start_process/${currentJobId}`, {
                 method: 'POST',
+                headers: getAuthHeaders(),
                 body: formData
             })
-                .then(res => res.json())
+                .then(async res => {
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        throw new Error(data.detail || 'No se pudo iniciar el proceso');
+                    }
+                    return data;
+                })
                 .then(data => {
                     console.log("Proceso iniciado:", data);
                     // Start Polling
+                    if (pollInterval) clearInterval(pollInterval);
                     pollInterval = setInterval(pollStatus, 1000);
                 })
                 .catch(err => {
                     alert("Error iniciando proceso: " + err);
-                    location.reload();
+                    clearInterval(timerInterval);
+                    processingCard.classList.add('hidden');
+                    uploadCard.classList.remove('hidden');
                 });
         }
 
@@ -317,13 +702,41 @@
 
         async function pollStatus() {
             try {
-                const res = await fetch(`/status/${currentJobId}`);
+                const authHeaders = getAuthHeaders();
+                const res = await fetch(`/status/${currentJobId}`, {
+                    headers: authHeaders
+                });
+
+                if (res.status === 404) {
+                    clearInterval(pollInterval);
+                    clearInterval(timerInterval);
+                    statusMessage.innerText = ">> JOB NO ENCONTRADO";
+                    alert("El proceso ya no existe en esta sesión. Recarga la página y vuelve a subir el archivo.");
+                    processingCard.classList.add('hidden');
+                    uploadCard.classList.remove('hidden');
+                    return;
+                }
+
+                if (!res.ok) {
+                    throw new Error(`Error consultando estado (${res.status})`);
+                }
+
                 const data = await res.json();
 
                 // Update Status Text
-                if (data.stage === 'preparing') {
+                if (data.status === 'failed') {
+                    clearInterval(pollInterval);
+                    clearInterval(timerInterval);
+                    alert("Error en el proceso: " + data.error);
+                    statusMessage.innerText = ">> ERROR EN EL PROCESO";
+                    processingCard.classList.add('hidden');
+                    uploadCard.classList.remove('hidden');
+                } else if (data.stage === 'preparing') {
                     updateSteps(1);
                     statusMessage.innerText = ">> PREPARANDO AUDIO...";
+                } else if (data.stage === 'extracting_audio') {
+                    updateSteps(1);
+                    statusMessage.innerText = ">> EXTRAYENDO Y OPTIMIZANDO AUDIO...";
                 } else if (data.stage.startsWith('transcribing')) {
                     updateSteps(2);
                     statusMessage.innerText = `>> TRANSCRIBIENDO CHUNK ${data.current_chunk}/${data.total_chunks}...`;
@@ -331,11 +744,6 @@
                     updateSteps(3);
                     statusMessage.innerText = ">> FINALIZADO";
                     finishJob(data.result);
-                } else if (data.status === 'failed') {
-                    clearInterval(pollInterval);
-                    clearInterval(timerInterval);
-                    alert("Error en el proceso: " + data.error);
-                    location.reload();
                 }
 
             } catch (e) {
@@ -412,7 +820,7 @@
             try {
                 const response = await fetch('/analyze', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({
                         text: text,
                         prompt: prompt,
@@ -420,18 +828,15 @@
                         job_id: currentJobId
                     })
                 });
+                if (!response.ok) {
+                    const err = await response.json();
+                    throw new Error(err.detail || 'Error en análisis');
+                }
 
                 const data = await response.json();
                 container.classList.remove('hidden');
-                // Simple markdown-to-html conversion for the presentation
-                let formatted = data.analysis
-                    .replace(/### (.*)/g, '<h3>$1</h3>')
-                    .replace(/## (.*)/g, '<h2>$1</h2>')
-                    .replace(/\*\* (.*)\*\*/g, '<strong>$1</strong>')
-                    .replace(/\n\n/g, '<p></p>')
-                    .replace(/\n/g, '<br>');
-                
-                resultDiv.innerHTML = formatted;
+                resultDiv.style.whiteSpace = 'pre-wrap';
+                resultDiv.textContent = data.analysis || '';
                 resultDiv.scrollIntoView({ behavior: 'smooth' });
             } catch (e) {
                 alert("Error en el análisis: " + e);
@@ -451,7 +856,7 @@
             try {
                 const response = await fetch('/export', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({
                         job_id: currentJobId,
                         include_analysis: true

@@ -5,8 +5,8 @@ Sistema de transcripción y análisis de video con IA.
 ## 🚀 Características
 
 - ✅ Transcripción de videos MP4 a texto
-- ✅ Modo local (Whisper) o cloud (OpenAI API)
-- ✅ Generación de resúmenes con IA (GPT-3.5/GPT-4)
+- ✅ Modo local (Whisper), cloud OpenAI Transcribe o cloud Gemini Audio
+- ✅ Generación de resúmenes con IA (OpenAI GPT-5.x o Gemini 3.x)
 - ✅ Auto-eliminación de videos procesados
 - ✅ Interfaz web moderna con barra de progreso visual
 - ✅ Exportación de transcripciones y resúmenes
@@ -35,11 +35,28 @@ cd ai-transcriber-core
 pip install -r requirements.txt
 ```
 
-4. **Configurar API Key de OpenAI:**
-Edita `main.py` y reemplaza `YOUR_API_KEY_HERE` con tu clave:
-```python
-client = OpenAI(api_key="tu-clave-aqui")
+4. **Configurar variables de entorno:**
+Copia `.env.example` como `.env` y completa al menos:
+```bash
+OPENAI_API_KEY=tu-clave-aqui
 ```
+Opcionales de seguridad/operacion:
+```bash
+APP_API_TOKEN=token-opcional-para-acceso-remoto
+MAX_UPLOAD_MB=6144
+APP_HOST=127.0.0.1
+APP_PORT=8002
+JOB_TTL_SECONDS=86400
+RATE_LIMIT_REQUESTS=30
+RATE_LIMIT_WINDOW_SECONDS=60
+UPLOAD_CHUNK_MB=16
+MAX_UPLOAD_CHUNKS=1000
+GEMINI_TRANSCRIPTION_SEGMENT_SECONDS=3600
+LOCAL_WHISPER_MODEL=small
+LOCAL_WHISPER_LANGUAGE=es
+```
+Si defines `APP_API_TOKEN`, el frontend debe enviarlo en header `X-API-Token`.
+Puedes guardarlo en el navegador con `localStorage.setItem('apiToken', 'tu-token')`.
 
 ## ▶️ Uso
 
@@ -57,10 +74,10 @@ uvicorn main:app --reload --port 8002
 http://127.0.0.1:8002
 ```
 
-3. **Transcribir un video:**
-   - Arrastra un archivo MP4 a la zona de carga
+3. **Transcribir audio o video:**
+   - Arrastra un archivo MP4, MP3, WAV, M4A, AAC, OGG, FLAC o WMA a la zona de carga
    - Selecciona modo de transcripción (Local/Cloud)
-   - Selecciona modelo para resumen (GPT-3.5/GPT-4)
+   - Selecciona modelo para resumen (OpenAI GPT-5.x o Gemini 3.x)
    - Opcionalmente marca "Eliminar video original al finalizar"
    - Clic en "INICIAR PROCESAMIENTO"
 
@@ -86,17 +103,20 @@ AI Transcriber Core/
 ## 🛠️ Tecnologías
 
 - **Backend:** FastAPI, Python
-- **Transcripción:** OpenAI Whisper (local/cloud)
-- **IA:** OpenAI GPT-3.5/GPT-4
+- **Transcripción:** Whisper local, OpenAI Transcribe o Gemini Audio
+- **IA:** OpenAI GPT-5.x y Gemini 3.x
 - **Frontend:** HTML, CSS, JavaScript
 - **Procesamiento:** FFmpeg
 
 ## 📝 Notas
 
-- Los videos se procesan en chunks de 10 minutos
+- Los videos se procesan en chunks de 5 minutos para local/OpenAI y de 60 minutos para Gemini, reduciendo el consumo de solicitudes.
 - Las transcripciones se guardan en la carpeta `uploads/`
 - Los archivos temporales se limpian automáticamente
-- El modo local usa el modelo Whisper "base"
+- El modo local usa Whisper `small`, idioma español y un glosario técnico inicial para mejorar nombres y conceptos del curso.
+- En equipos NVIDIA, instala PyTorch CUDA para acelerar Whisper: `.venv\\Scripts\\python.exe -m pip install --upgrade --force-reinstall torch==2.10.0+cu128 --index-url https://download.pytorch.org/whl/cu128`.
+- El modo cloud usa `OPENAI_TRANSCRIPTION_MODEL` (`gpt-4o-mini-transcribe` por defecto)
+- El modo Gemini usa `GEMINI_TRANSCRIPTION_MODEL` (`gemini-3.5-flash` por defecto)
 
 ## 🤝 Contribuciones
 
